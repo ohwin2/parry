@@ -14,6 +14,7 @@ canvas{display:block;position:absolute;left:50%;top:50%;transform:translate(-50%
 <canvas id="c"></canvas>
 <script>
 // 튕겨내 PARRY
+// v0.5.0 - 터치 패드: 손가락을 댄 자리에 패드 생성, 끌어서 방패 조종, 탭(또는 패드 잡은 채 다른 손가락 탭)으로 튕기기, 끌기 시작하면 첫 튕김 취소
 // v0.4.0 - 모바일 조작 개선: 터치 자동 조준(손을 떼면 가장 급한 탄을 바라봄, 누른 채 끌면 직접 조준), 탭 조준 보정(탭 방향 ±60° 안의 가장 급한 탄으로 자동 조준), 터치 판정 보너스(+0.04초, PERFECT +0.02초), 진동 피드백
 // v0.3.1 - 밸런스: 아이템 드롭 12/20%→7/11%, 회복 비중 0.6, 스킬 충전 0.08/0.20→0.05/0.12, 방패 성장 15°→10°, 판정 성장 0.03→0.02초, 경험치 증가폭 4→5, 연장전 강화(탄속 +15%, 발사 ×0.85, 적 최대 12)
 // v0.3.0 - 아이템 3종(회복·폭탄·감속, 방패로 받기), 경험치·레벨 업 카드(능력 향상 6종), 스킬 3종(게이지·Shift/X/우클릭/버튼)
@@ -37,7 +38,8 @@ const CONFIG = {
     perfectMul: 2.6,       // PERFECT 탄 속도 배율(관통)
   },
   bullet: { r: 5 },
-  touch: { trackWithin: 1.2, holdAfterTap: 0.3, assist: 1.05, windowBonus: 0.04, perfectBonus: 0.02, vibrate: { parry: 12, perfect: 30, hurt: 80 } }, // 터치 전용: 조준 보정 각도(rad, ±60°), 판정 보너스(초), 진동(ms)
+  touch: { pad: { r: 46, knob: 18, dead: 12, cancelWithin: 0.25, holdAfter: 0.6 }, // 패드 반지름·손잡이·끌기 인정 거리(px), 끌기 시작 시 튕김 취소 시간, 패드를 놓은 뒤 방향 유지(초)
+    trackWithin: 1.2, holdAfterTap: 0.3, assist: 1.05, windowBonus: 0.04, perfectBonus: 0.02, vibrate: { parry: 12, perfect: 30, hurt: 80 } }, // 터치 전용: 조준 보정 각도(rad, ±60°), 판정 보너스(초), 진동(ms)
   items: {                // 적이 떨어뜨리고 코어 쪽으로 날아온다. 방패로 받아야 획득, 코어에 닿으면 사라짐
     drop: 0.07, perfectDrop: 0.11, speed: 60, r: 9, slowTime: 4, slowMul: 0.5,
     types: { heal: { color: '#5f8', w: 0.6 }, bomb: { color: '#ffd23f', w: 0.8 }, slow: { color: '#5af', w: 1 } },
@@ -154,7 +156,7 @@ function newRun() {
   };
 }
 newRun();
-function startGame() { newRun(); state = 'play'; autoPaused = false; parryReq = false; sfx.start(); }
+function startGame() { newRun(); pad = null; touchDown = false; state = 'play'; autoPaused = false; parryReq = false; sfx.start(); }
 
 function level() { return Math.max(0, Math.floor(G.t / CONFIG.levelTime) + G.levelOffset); }
 const levelCache = [];
@@ -303,7 +305,7 @@ function updatePlay(dt) {
   } else if (touchMode) {
     // 터치: 끌고 있으면 손가락 방향, 방금 탭했으면 그 방향 유지, 그 외에는 가장 급한 탄을 자동으로 바라봄
     G.manualT = Math.max(0, G.manualT - dt);
-    if (touchDown && !touchStart && pointerAng !== null) { G.shTarget = pointerAng; G.shAng = pointerAng; }
+    if (pad && pad.dragging && pointerAng !== null) { G.shTarget = pointerAng; G.shAng = pointerAng; }   // 패드로 조종 중
     else if (G.manualT <= 0) { const a = imminentAngle(); if (a !== null) G.shTarget = a; }
   } else if (pointerAng !== null) { G.shTarget = pointerAng; G.shAng = pointerAng; }
   const dA = angDiff(G.shTarget, G.shAng);
@@ -692,7 +694,7 @@ function render() {
     text('늦게 누를수록 PERFECT · 관통', W / 2, 514, 15, C.perfect, 'center', 'normal');
     text('잡을수록 레벨 업 · 아이템은 방패로 받기', W / 2, 536, 15, '#d9b8ff', 'center', 'normal');
     text('PC  마우스 조준 + 클릭 / 방향키 + Space · 스킬 Shift', W / 2, 564, 12, '#aab', 'center', 'normal');
-    text('모바일  자동 조준 · 타이밍 맞춰 탭 · 끌면 직접 조준', W / 2, 582, 12, '#aab', 'center', 'normal');
+    text('모바일  탭 = 튕기기 · 누른 채 끌면 패드로 조준', W / 2, 582, 12, '#aab', 'center', 'normal');
     if (Math.floor(titleT * 2) % 2 === 0) text('클릭 · 탭 · Space로 시작', W / 2, 614, 16, C.text);
     if (best > 0) text('BEST ' + best, W / 2, 200, 14, '#889');
   }
@@ -713,8 +715,21 @@ function render() {
     text('일시정지', W / 2, H / 2 - 16, 28, C.text);
     text('클릭 · 탭 · Space로 계속', W / 2, H / 2 + 20, 14, '#aab', 'center', 'normal');
   }
+  drawPad();
   if (state === 'play' && G.choosing) drawChoice();
   if (debug) drawDebug();
+}
+
+function drawPad() {
+  if (!(state === 'play' && pad && !G.choosing)) return;
+  const P = CONFIG.touch.pad;
+  if (!pad.dragging && performance.now() - pad.t0 < 120) return;   // 짧은 탭에는 패드를 그리지 않음(깜빡임 방지)
+  let dx = pad.x - pad.ox, dy = pad.y - pad.oy; const d = Math.hypot(dx, dy);
+  if (d > P.r) { dx *= P.r / d; dy *= P.r / d; }
+  ctx.fillStyle = 'rgba(60,255,255,0.07)'; ctx.strokeStyle = 'rgba(60,255,255,0.4)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(pad.ox, pad.oy, P.r, 0, TAU); ctx.fill(); ctx.stroke();
+  if (pad.dragging && d > 4) { const a = Math.atan2(dy, dx); ctx.strokeStyle = 'rgba(60,255,255,0.9)'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(pad.ox, pad.oy, P.r, a - 0.45, a + 0.45); ctx.stroke(); }
+  ctx.fillStyle = 'rgba(60,255,255,0.5)'; ctx.beginPath(); ctx.arc(pad.ox + dx, pad.oy + dy, P.knob, 0, TAU); ctx.fill();
 }
 
 const CARD = { x: 28, w: 304, h: 92, y0: 196, gap: 108 };
@@ -810,10 +825,25 @@ function angFromEvent(e) {
   const x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
   return Math.atan2(y - CY, x - CX);
 }
-let touchDown = false, touchStart = null;
+// ===== 터치: 손가락을 댄 자리에 패드가 생김 =====
+// 탭 = 튕겨내기(방패가 향한 쪽 ±60° 안의 가장 급한 탄으로 보정). 누른 채 끌면 패드로 방패 방향 조종.
+// 패드를 잡은 채 다른 손가락으로 아무 곳이나 탭해도 튕겨내기. 손을 떼고 있으면 자동 조준.
+let touchDown = false, pad = null;
+function touchTap() {
+  if (!(pad && pad.dragging)) { const a = assistAim(G.shAng); G.shAng = G.shTarget = a; G.manualT = CONFIG.touch.holdAfterTap; }
+  parryReq = true;
+}
 window.addEventListener('pointermove', e => {
-  if (e.pointerType === 'mouse') { touchMode = false; pointerAng = angFromEvent(e); aimMode = 'pointer'; }
-  else if (touchDown) { const p = toLogical(e); if (touchStart && Math.hypot(p.x - touchStart.x, p.y - touchStart.y) > 12) { touchStart = null; } if (!touchStart) { pointerAng = angFromEvent(e); aimMode = 'pointer'; } } // 12px 넘게 움직여야 드래그 조준(탭의 미세한 흔들림이 보정 각도를 덮어쓰지 않게)
+  if (e.pointerType === 'mouse') { touchMode = false; pointerAng = angFromEvent(e); aimMode = 'pointer'; return; }
+  if (!pad || e.pointerId !== pad.id) return;
+  const p = toLogical(e), P = CONFIG.touch.pad; pad.x = p.x; pad.y = p.y;
+  const dx = p.x - pad.ox, dy = p.y - pad.oy, d = Math.hypot(dx, dy);
+  if (!pad.dragging && d > P.dead) {
+    pad.dragging = true;
+    // 끌기 시작 = 패드 조작. 손을 댈 때 나간 튕겨내기가 아직 아무것도 못 쳤으면 취소(헛치기 대기 시간 없앰)
+    if (state === 'play' && G.parries === pad.parries && G.parryT <= P.cancelWithin) { G.parryT = 99; G.parryCD = 0; parryReq = false; }
+  }
+  if (pad.dragging && d > 4) { pointerAng = Math.atan2(dy, dx); aimMode = 'pointer'; }
 });
 function toLogical(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale }; }
 window.addEventListener('pointerdown', e => {
@@ -823,17 +853,28 @@ window.addEventListener('pointerdown', e => {
   if (e.button !== undefined && e.button > 0) return;
   const B = CONFIG.skill.btn;
   if (state === 'play' && !autoPaused && G.skill && Math.hypot(pt.x - B.x, pt.y - B.y) <= B.r + 8) { skillReq = true; return; } // 스킬 버튼
-  touchDown = e.pointerType !== 'mouse'; touchMode = touchDown; touchStart = pt;
-  pointerAng = angFromEvent(e); aimMode = 'pointer';
-  if (state === 'play' && !autoPaused) { if (touchMode) touchParry(pointerAng); else { G.shAng = G.shTarget = pointerAng; parryReq = true; } return; } // 탭한 방향으로 즉시 돌리고 튕겨내기
+  touchMode = e.pointerType !== 'mouse';
+  if (!touchMode) { pointerAng = angFromEvent(e); aimMode = 'pointer'; }
+  if (state === 'play' && !autoPaused) {
+    if (touchMode) {
+      if (!pad) pad = { id: e.pointerId, ox: pt.x, oy: pt.y, x: pt.x, y: pt.y, dragging: false, parries: G.parries, t0: performance.now() };
+      touchDown = true;
+      touchTap();
+    } else { G.shAng = G.shTarget = pointerAng; parryReq = true; } // 마우스: 클릭한 방향으로 즉시 돌리고 튕겨내기
+    return;
+  }
   primaryAction();
 });
-window.addEventListener('pointerup', () => { touchDown = false; });
-window.addEventListener('pointercancel', () => { touchDown = false; });
+function endPointer(e) {
+  if (pad && e.pointerId === pad.id) { if (pad.dragging && state === 'play') G.manualT = CONFIG.touch.pad.holdAfter; pad = null; }
+  touchDown = !!pad;
+}
+window.addEventListener('pointerup', endPointer);
+window.addEventListener('pointercancel', endPointer);
 window.addEventListener('contextmenu', e => e.preventDefault());
 document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
 
-function pauseIfPlaying() { keys.left = keys.right = keys.up = keys.down = false; touchDown = false; if (state === 'play') autoPaused = true; }
+function pauseIfPlaying() { keys.left = keys.right = keys.up = keys.down = false; touchDown = false; pad = null; if (state === 'play') autoPaused = true; }
 document.addEventListener('visibilitychange', () => { if (document.hidden) pauseIfPlaying(); });
 window.addEventListener('blur', pauseIfPlaying);
 
