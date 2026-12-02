@@ -14,6 +14,7 @@ canvas{display:block;position:absolute;left:50%;top:50%;transform:translate(-50%
 <canvas id="c"></canvas>
 <script>
 // 튕겨내 PARRY
+// v0.6.0 - 모바일: 손을 떼는 순간 반사(누르고 있는 동안은 조준만), 패드 시작 시 튕김 취소 장치 제거, BUG-003 수정(끌지 않으면 터치 자동 조준이 동작하지 않던 문제)
 // v0.5.0 - 터치 패드: 손가락을 댄 자리에 패드 생성, 끌어서 방패 조종, 탭(또는 패드 잡은 채 다른 손가락 탭)으로 튕기기, 끌기 시작하면 첫 튕김 취소
 // v0.4.0 - 모바일 조작 개선: 터치 자동 조준(손을 떼면 가장 급한 탄을 바라봄, 누른 채 끌면 직접 조준), 탭 조준 보정(탭 방향 ±60° 안의 가장 급한 탄으로 자동 조준), 터치 판정 보너스(+0.04초, PERFECT +0.02초), 진동 피드백
 // v0.3.1 - 밸런스: 아이템 드롭 12/20%→7/11%, 회복 비중 0.6, 스킬 충전 0.08/0.20→0.05/0.12, 방패 성장 15°→10°, 판정 성장 0.03→0.02초, 경험치 증가폭 4→5, 연장전 강화(탄속 +15%, 발사 ×0.85, 적 최대 12)
@@ -38,7 +39,7 @@ const CONFIG = {
     perfectMul: 2.6,       // PERFECT 탄 속도 배율(관통)
   },
   bullet: { r: 5 },
-  touch: { pad: { r: 46, knob: 18, dead: 12, cancelWithin: 0.25, holdAfter: 0.6 }, // 패드 반지름·손잡이·끌기 인정 거리(px), 끌기 시작 시 튕김 취소 시간, 패드를 놓은 뒤 방향 유지(초)
+  touch: { pad: { r: 46, knob: 18, dead: 12, holdAfter: 0.6 }, // 패드 반지름·손잡이·끌기 인정 거리(px), 손을 뗀 뒤 방향 유지(초)
     trackWithin: 1.2, holdAfterTap: 0.3, assist: 1.05, windowBonus: 0.04, perfectBonus: 0.02, vibrate: { parry: 12, perfect: 30, hurt: 80 } }, // 터치 전용: 조준 보정 각도(rad, ±60°), 판정 보너스(초), 진동(ms)
   items: {                // 적이 떨어뜨리고 코어 쪽으로 날아온다. 방패로 받아야 획득, 코어에 닿으면 사라짐
     drop: 0.07, perfectDrop: 0.11, speed: 60, r: 9, slowTime: 4, slowMul: 0.5,
@@ -156,7 +157,7 @@ function newRun() {
   };
 }
 newRun();
-function startGame() { newRun(); pad = null; touchDown = false; state = 'play'; autoPaused = false; parryReq = false; sfx.start(); }
+function startGame() { newRun(); pad = null; tapIds.clear(); touchDown = false; state = 'play'; autoPaused = false; parryReq = false; sfx.start(); }
 
 function level() { return Math.max(0, Math.floor(G.t / CONFIG.levelTime) + G.levelOffset); }
 const levelCache = [];
@@ -299,14 +300,14 @@ function updatePlay(dt) {
   if (bot) {
     const b = botThink(); G.shTarget = b.ang; if (b.parry) parryReq = true;
     if (G.skill && G.gauge >= 1 && G.bullets.filter(x => !x.ref).length >= 2) skillReq = true;
-  } else if (aimMode === 'keys') {
-    const dx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0), dy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
-    if (dx || dy) G.shTarget = Math.atan2(dy, dx);
-  } else if (touchMode) {
+  } else if (touchMode) {   // 터치 모드를 키보드보다 먼저 확인(키보드를 누르면 touchMode가 꺼짐) — BUG-003
     // 터치: 끌고 있으면 손가락 방향, 방금 탭했으면 그 방향 유지, 그 외에는 가장 급한 탄을 자동으로 바라봄
     G.manualT = Math.max(0, G.manualT - dt);
     if (pad && pad.dragging && pointerAng !== null) { G.shTarget = pointerAng; G.shAng = pointerAng; }   // 패드로 조종 중
     else if (G.manualT <= 0) { const a = imminentAngle(); if (a !== null) G.shTarget = a; }
+  } else if (aimMode === 'keys') {
+    const dx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0), dy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+    if (dx || dy) G.shTarget = Math.atan2(dy, dx);
   } else if (pointerAng !== null) { G.shTarget = pointerAng; G.shAng = pointerAng; }
   const dA = angDiff(G.shTarget, G.shAng);
   G.shAng += clamp(dA, -S.rotSpeed * dt, S.rotSpeed * dt);
@@ -694,7 +695,7 @@ function render() {
     text('늦게 누를수록 PERFECT · 관통', W / 2, 514, 15, C.perfect, 'center', 'normal');
     text('잡을수록 레벨 업 · 아이템은 방패로 받기', W / 2, 536, 15, '#d9b8ff', 'center', 'normal');
     text('PC  마우스 조준 + 클릭 / 방향키 + Space · 스킬 Shift', W / 2, 564, 12, '#aab', 'center', 'normal');
-    text('모바일  탭 = 튕기기 · 누른 채 끌면 패드로 조준', W / 2, 582, 12, '#aab', 'center', 'normal');
+    text('모바일  누른 채 끌어 조준 · 손을 떼면 반사', W / 2, 582, 12, '#aab', 'center', 'normal');
     if (Math.floor(titleT * 2) % 2 === 0) text('클릭 · 탭 · Space로 시작', W / 2, 614, 16, C.text);
     if (best > 0) text('BEST ' + best, W / 2, 200, 14, '#889');
   }
@@ -826,9 +827,11 @@ function angFromEvent(e) {
   return Math.atan2(y - CY, x - CX);
 }
 // ===== 터치: 손가락을 댄 자리에 패드가 생김 =====
-// 탭 = 튕겨내기(방패가 향한 쪽 ±60° 안의 가장 급한 탄으로 보정). 누른 채 끌면 패드로 방패 방향 조종.
-// 패드를 잡은 채 다른 손가락으로 아무 곳이나 탭해도 튕겨내기. 손을 떼고 있으면 자동 조준.
+// 누르고 있는 동안 = 조준(끌면 패드 방향으로 방패가 돌아감). 손을 떼는 순간 = 튕겨내기.
+// 짧은 탭은 떼는 순간 방패가 향한 쪽 ±60° 안의 가장 급한 탄으로 보정해서 튕김.
+// 패드를 잡은 채 다른 손가락을 댔다 떼도 튕김(패드 방향 그대로). 손을 대지 않을 때는 자동 조준.
 let touchDown = false, pad = null;
+const tapIds = new Set();   // 패드가 아닌 손가락(두 번째 손가락 등)
 function touchTap() {
   if (!(pad && pad.dragging)) { const a = assistAim(G.shAng); G.shAng = G.shTarget = a; G.manualT = CONFIG.touch.holdAfterTap; }
   parryReq = true;
@@ -836,13 +839,9 @@ function touchTap() {
 window.addEventListener('pointermove', e => {
   if (e.pointerType === 'mouse') { touchMode = false; pointerAng = angFromEvent(e); aimMode = 'pointer'; return; }
   if (!pad || e.pointerId !== pad.id) return;
-  const p = toLogical(e), P = CONFIG.touch.pad; pad.x = p.x; pad.y = p.y;
+  const p = toLogical(e); pad.x = p.x; pad.y = p.y;
   const dx = p.x - pad.ox, dy = p.y - pad.oy, d = Math.hypot(dx, dy);
-  if (!pad.dragging && d > P.dead) {
-    pad.dragging = true;
-    // 끌기 시작 = 패드 조작. 손을 댈 때 나간 튕겨내기가 아직 아무것도 못 쳤으면 취소(헛치기 대기 시간 없앰)
-    if (state === 'play' && G.parries === pad.parries && G.parryT <= P.cancelWithin) { G.parryT = 99; G.parryCD = 0; parryReq = false; }
-  }
+  if (!pad.dragging && d > CONFIG.touch.pad.dead) pad.dragging = true;
   if (pad.dragging && d > 4) { pointerAng = Math.atan2(dy, dx); aimMode = 'pointer'; }
 });
 function toLogical(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale }; }
@@ -856,25 +855,33 @@ window.addEventListener('pointerdown', e => {
   touchMode = e.pointerType !== 'mouse';
   if (!touchMode) { pointerAng = angFromEvent(e); aimMode = 'pointer'; }
   if (state === 'play' && !autoPaused) {
-    if (touchMode) {
-      if (!pad) pad = { id: e.pointerId, ox: pt.x, oy: pt.y, x: pt.x, y: pt.y, dragging: false, parries: G.parries, t0: performance.now() };
+    if (touchMode) {   // 터치: 누를 때는 조준만, 튕겨내기는 손을 뗄 때(endPointer)
+      if (!pad) pad = { id: e.pointerId, ox: pt.x, oy: pt.y, x: pt.x, y: pt.y, dragging: false, t0: performance.now() };
+      else tapIds.add(e.pointerId);
       touchDown = true;
-      touchTap();
     } else { G.shAng = G.shTarget = pointerAng; parryReq = true; } // 마우스: 클릭한 방향으로 즉시 돌리고 튕겨내기
     return;
   }
   primaryAction();
 });
 function endPointer(e) {
-  if (pad && e.pointerId === pad.id) { if (pad.dragging && state === 'play') G.manualT = CONFIG.touch.pad.holdAfter; pad = null; }
-  touchDown = !!pad;
+  const canHit = state === 'play' && !autoPaused && !G.choosing;
+  if (pad && e.pointerId === pad.id) {
+    if (canHit) {
+      if (pad.dragging) { if (pointerAng !== null) G.shAng = G.shTarget = pointerAng; G.manualT = CONFIG.touch.pad.holdAfter; parryReq = true; }
+      else touchTap();
+    }
+    pad = null;
+  } else if (tapIds.has(e.pointerId)) { tapIds.delete(e.pointerId); if (canHit) touchTap(); }
+  touchDown = !!pad || tapIds.size > 0;
 }
+function cancelPointer(e) { if (pad && e.pointerId === pad.id) pad = null; tapIds.delete(e.pointerId); touchDown = !!pad || tapIds.size > 0; } // 취소는 튕기지 않음
 window.addEventListener('pointerup', endPointer);
-window.addEventListener('pointercancel', endPointer);
+window.addEventListener('pointercancel', cancelPointer);
 window.addEventListener('contextmenu', e => e.preventDefault());
 document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
 
-function pauseIfPlaying() { keys.left = keys.right = keys.up = keys.down = false; touchDown = false; pad = null; if (state === 'play') autoPaused = true; }
+function pauseIfPlaying() { keys.left = keys.right = keys.up = keys.down = false; touchDown = false; pad = null; tapIds.clear(); if (state === 'play') autoPaused = true; }
 document.addEventListener('visibilitychange', () => { if (document.hidden) pauseIfPlaying(); });
 window.addEventListener('blur', pauseIfPlaying);
 
