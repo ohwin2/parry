@@ -14,6 +14,7 @@ canvas{display:block;position:absolute;left:50%;top:50%;transform:translate(-50%
 <canvas id="c"></canvas>
 <script>
 // 튕겨내 PARRY
+// v0.8.0 - 공정성: 서로 다른 방향 탄의 동시 도착 방지(예고 직전 예약 + 쏘는 순간 재확인, 최소 간격 0.45초 → 8단계 이후 0.30초). 압박 보충: 연장전 발사 간격 ×0.8, 접근 속도 +1.5px/s/단계
 // v0.7.0 - 모바일: 손을 대는 순간에도 반사(댈 때·뗄 때 모두). 댈 때 헛친 손가락은 뗄 때 대기 시간 무시
 // v0.6.0 - 모바일: 손을 떼는 순간 반사(누르고 있는 동안은 조준만), 패드 시작 시 튕김 취소 장치 제거, BUG-003 수정(끌지 않으면 터치 자동 조준이 동작하지 않던 문제)
 // v0.5.0 - 터치 패드: 손가락을 댄 자리에 패드 생성, 끌어서 방패 조종, 탭(또는 패드 잡은 채 다른 손가락 탭)으로 튕기기, 끌기 시작하면 첫 튕김 취소
@@ -79,7 +80,8 @@ const CONFIG = {
     { maxE: 6, spawn: 1.0, bullet: 240, fire: [1.4, 1.9], approach: 12, types: { basic: 0.3, burst: 0.3, fast: 0.4 } },
     { maxE: 7, spawn: 0.9, bullet: 255, fire: [1.3, 1.8], approach: 13, types: { basic: 0.3, burst: 0.3, fast: 0.4 } },
   ],
-  overtime: { bulletMul: 0.15, fireMul: 0.85, minFire: 0.6, maxE: 12 }, // 마지막 단계 이후 단계마다 탄속 +15%, 발사 간격 ×0.85
+  fair: { gapStart: 0.45, gapEnd: 0.30, gapLevels: 7, sameDir: 0.5 }, // 서로 다른 방향 탄의 최소 도착 간격(1단계 0.45초 → 8단계 이후 0.30초), 같은 방향으로 보는 각도(rad, ±29°)
+  overtime: { bulletMul: 0.15, fireMul: 0.80, minFire: 0.5, maxE: 12, approachAdd: 1.5 }, // 마지막 단계 이후 단계마다 탄속 +15%, 발사 간격 ×0.8, 접근 속도 +1.5px/s
   fx: { hitstopNormal: 0.04, hitstopPerfect: 0.09, hitstopHurt: 0.12, shakeHurt: 12, shakePerfect: 5, deathFreeze: 0.9, popupTime: 0.7 },
   overDelay: 0.6,
   colors: { bg: '#08070f', ring: '#17152a', core: '#6ff', shield: '#3ff', ref: '#e8ffff', perfect: '#ffe14a', text: '#eef', hurt: '#ff3b3b' },
@@ -171,6 +173,7 @@ function levelParams(lv) {
     bullet: b.bullet * (1 + O.bulletMul * e),
     fire: [Math.max(O.minFire, b.fire[0] * f), Math.max(O.minFire + 0.3, b.fire[1] * f)],
     maxE: Math.min(O.maxE, b.maxE + e),
+    approach: b.approach + O.approachAdd * e,
   }));
 }
 const UPC = CONFIG.upgrades;
@@ -251,6 +254,47 @@ function spawnEnemy(forceType) {
   });
 }
 const ePos = e => ({ x: CX + Math.cos(e.ang) * e.dist, y: CY + Math.sin(e.ang) * e.dist });
+
+// ===================== 공정성: 다른 방향 탄의 동시 도착 방지 =====================
+// 방패는 한 번에 한 방향만 막으므로, 서로 다른 방향의 탄이 거의 같은 순간에 도착하면 실력으로 막을 수 없다.
+// 적이 예고를 시작하기 직전에 이번 발사(연사면 전체)의 방패 도착 시간을 계산하고,
+// 다른 방향에서 오는 탄·다른 적의 예약과 최소 간격이 안 되면 발사를 그만큼 미룬다.
+function fairGap() { const F = CONFIG.fair; return lerp(F.gapStart, F.gapEnd, clamp(level() / F.gapLevels, 0, 1)); }
+function shotDelay(e, L, lead) {   // 지금부터 lead초 뒤에 쏜다고 할 때 필요한 지연 시간
+  const T = CONFIG.enemy.types[e.type], F = CONFIG.fair, sp = L.bullet * T.speedMul;
+  const travel = Math.max(0, e.dist - SR - CONFIG.bullet.r) / sp;
+  const start = G.t + lead + travel, len = (T.shots - 1) * T.gap, gap = fairGap();
+  const busy = [];
+  for (const b of G.bullets) {
+    if (b.ref || b.dead) continue;
+    const bsp = Math.hypot(b.vx, b.vy) || 1, ba = Math.atan2(-b.vy, -b.vx);
+    if (Math.abs(angDiff(ba, e.ang)) <= F.sameDir) continue;              // 같은 방향이면 한 번에 막을 수 있음
+    const d = (b.x - CX) * -b.vx / bsp + (b.y - CY) * -b.vy / bsp;
+    const arr = G.t + Math.max(0, d - SR - b.r) / bsp;
+    busy.push([arr, arr]);
+  }
+  for (const o of G.enemies) if (o !== e && !o.dead && o.resv && Math.abs(angDiff(o.ang, e.ang)) > F.sameDir) busy.push(o.resv);
+  let delay = 0;
+  for (let k = 0; k < 20; k++) {   // 겹치는 구간이 없어질 때까지 뒤로 민다
+    let moved = false;
+    for (const [a, b] of busy) {
+      if (start + delay < b + gap && start + delay + len > a - gap) { delay = b + gap - start; moved = true; }
+    }
+    if (!moved) break;
+  }
+  e.resv = [start + delay, start + delay + len];
+  return delay;
+}
+function scheduleShot(e, L) {   // 예고 직전: 미리 예약하고 필요하면 미룸(예고가 아직 안 보일 때라 자연스러움)
+  const d = shotDelay(e, L, e.fireT);
+  e.fireT += d; if (d > 0) G.delayed = (G.delayed || 0) + 1;
+}
+function readyToFire(e, L) {     // 쏘는 순간: 지금 거리로 다시 확인(적이 화면 가장자리를 돌며 거리가 바뀌었을 수 있음)
+  if ((e.recheck || 0) >= 20) return true;  // 20번 넘게 미뤄지면 그냥 쏨(무한 대기 방지. 그동안 적은 예고를 켠 채 다가옴)
+  const d = shotDelay(e, L, 0);
+  if (d > 0.01) { e.fireT = d; e.recheck = (e.recheck || 0) + 1; G.delayed = (G.delayed || 0) + 1; return false; } // 예고를 유지한 채 조금 더 기다림
+  return true;
+}
 
 function fireBullet(e, L) {
   const T = CONFIG.enemy.types[e.type], p = ePos(e), sp = L.bullet * T.speedMul;
@@ -335,10 +379,11 @@ function updatePlay(dt) {
     if (e.dist <= SR + e.r) { e.dead = true; const p = ePos(e); burst(p.x, p.y, 20, CONFIG.enemy.types[e.type].color, 200); hurt('contact'); if (state !== 'play') return; continue; }
     if (e.burstLeft > 0) {
       e.burstT -= wdt;
-      if (e.burstT <= 0) { fireBullet(e, L); e.burstLeft--; e.burstT = CONFIG.enemy.types[e.type].gap; }
+      if (e.burstT <= 0) { fireBullet(e, L); e.burstLeft--; e.burstT = CONFIG.enemy.types[e.type].gap; if (e.burstLeft === 0) e.resv = null; }
     } else {
+      if (!e.resv && e.fireT <= CONFIG.enemy.telegraph + 0.05) scheduleShot(e, L);   // 예고 직전에 도착 시간 예약(동시 도착 방지)
       e.fireT -= wdt;
-      if (e.fireT <= 0) { e.burstLeft = CONFIG.enemy.types[e.type].shots; e.burstT = 0; e.fireT = lerp(L.fire[0], L.fire[1], G.rng()); }
+      if (e.fireT <= 0 && readyToFire(e, L)) { e.burstLeft = CONFIG.enemy.types[e.type].shots; e.burstT = 0; e.recheck = 0; e.fireT = lerp(L.fire[0], L.fire[1], G.rng()); }
     }
   }
 
