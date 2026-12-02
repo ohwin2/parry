@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>튕겨내 PARRY</title>
+<style>
+html,body{margin:0;height:100%;background:#08070f;overflow:hidden;touch-action:none;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;overscroll-behavior:none}
+canvas{display:block;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);touch-action:none;cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// 튕겨내 PARRY
+// v0.3.1 - 밸런스: 아이템 드롭 12/20%→7/11%, 회복 비중 0.6, 스킬 충전 0.08/0.20→0.05/0.12, 방패 성장 15°→10°, 판정 성장 0.03→0.02초, 경험치 증가폭 4→5, 연장전 강화(탄속 +15%, 발사 ×0.85, 적 최대 12)
+// v0.3.0 - 아이템 3종(회복·폭탄·감속, 방패로 받기), 경험치·레벨 업 카드(능력 향상 6종), 스킬 3종(게이지·Shift/X/우클릭/버튼)
+// v0.2.1 - BUG-002 수정: 고속 탄이 한 프레임에 방패 판정을 건너뛰던 문제(첫 진입 프레임 검사 + 날아온 방향 기준 거리·각도)
+// v0.2.0 - 난이도 완화: 튕김 판정 0.16→0.22초, PERFECT 0.06→0.08초, 방패 72°→89°, 단계 20초, 1~3단계 감속. 게임오버에 마지막 피격 원인 표시
+// v0.1.1 - 난이도 상향: 단계 15초, 적 생성·탄속·접근 속도 증가, 연장전 강화
+// v0.1.0 - 첫 프로토타입: 방패 조준 + 타이밍 튕겨내기(퍼펙트=관통), 적 3종, 난이도 8단계 + 연장전, 디버그 모드, 자동 플레이 봇
+'use strict';
+
+// ===================== 튜닝 값 =====================
+const CONFIG = {
+  W: 360, H: 640, STEP: 1 / 60,
+  center: { x: 180, y: 345 },
+  core: { r: 16, hp: 3, hurtInv: 1.0 },          // 체력 3, 맞은 뒤 1초 무적
+  shield: { r: 44, arc: 1.55, rotSpeed: 22 },    // 방패 반지름, 덮는 각도(rad, 약 89°), 키보드 회전 속도(rad/s)
+  parry: {
+    window: 0.22,          // 누른 뒤 이 시간 안에 탄이 닿으면 튕겨냄
+    perfect: 0.08,         // 누른 뒤 이 시간 안에 닿으면 PERFECT(늦게 누를수록 좋음)
+    cooldown: 0.30,        // 헛치면 다음 누르기까지 대기. 성공하면 즉시 초기화
+    normalMul: 1.7,        // 튕겨낸 탄 속도 배율
+    perfectMul: 2.6,       // PERFECT 탄 속도 배율(관통)
+  },
+  bullet: { r: 5 },
+  items: {                // 적이 떨어뜨리고 코어 쪽으로 날아온다. 방패로 받아야 획득, 코어에 닿으면 사라짐
+    drop: 0.07, perfectDrop: 0.11, speed: 60, r: 9, slowTime: 4, slowMul: 0.5,
+    types: { heal: { color: '#5f8', w: 0.6 }, bomb: { color: '#ffd23f', w: 0.8 }, slow: { color: '#5af', w: 1 } },
+  },
+  xp: { base: 5, step: 5, kill: 1, perfect: 2 },   // 레벨 업 필요 경험치 = 5, 10, 15, 20 …
+  upgrades: {
+    arc: { max: 3, add: 0.17 },                   // 방패 +10°
+    window: { max: 3, add: 0.02, perf: 0.01 },    // 판정 +0.02초, PERFECT +0.01초
+    hp: { max: 2 },                               // 최대 체력 +1
+    split: { max: 2, spread: 0.28 },              // 튕길 때 양옆으로 1쌍씩 추가 탄
+    pierce: { max: 2 },                           // 일반 튕김도 적 1마리씩 더 관통
+    combo: { max: 2, add: 1.0 },                  // 연속 유지 +1초
+  },
+  skill: { chargeParry: 0.05, chargePerfect: 0.12, slow: { time: 4, mul: 0.35 }, auto: { time: 4 }, btn: { x: 318, y: 588, r: 30 } },
+  score: { kill: 100, perfectBonus: 100, cancel: 20, comboWindow: 2.5, comboStep: 0.25, multMax: 4 },
+  enemy: {
+    r: 12, edgeMargin: 26, topMargin: 70, maxDist: 250, minAngleGap: 0.6,
+    telegraph: 0.6,        // 발사 전 예고 시간
+    orbit: 0.15,           // 주변을 도는 속도(rad/s, 개체별 0.5~1.5배)
+    appear: 0.5,           // 나타나는 연출 시간(이 동안 발사 안 함)
+    types: {
+      basic: { color: '#ff4fd8', shots: 1, gap: 0, speedMul: 1.0 },
+      burst: { color: '#ffa23f', shots: 3, gap: 0.22, speedMul: 0.9 },
+      fast:  { color: '#ff3b3b', shots: 1, gap: 0, speedMul: 1.7 },
+    },
+  },
+  levelTime: 20,
+  levels: [ // maxE: 동시 최대 적 수, spawn: 생성 간격 s, bullet: 탄속 px/s, fire: 발사 간격 범위 s, approach: 다가오는 속도 px/s, types: 출현 비율
+    { maxE: 2, spawn: 2.4, bullet: 130, fire: [2.4, 3.4], approach: 5,  types: { basic: 1, burst: 0, fast: 0 } },
+    { maxE: 3, spawn: 2.0, bullet: 145, fire: [2.2, 3.2], approach: 6,  types: { basic: 0.75, burst: 0.25, fast: 0 } },
+    { maxE: 3, spawn: 1.7, bullet: 160, fire: [2.0, 3.0], approach: 7,  types: { basic: 0.55, burst: 0.25, fast: 0.2 } },
+    { maxE: 4, spawn: 1.3, bullet: 195, fire: [1.7, 2.4], approach: 9,  types: { basic: 0.45, burst: 0.3, fast: 0.25 } },
+    { maxE: 5, spawn: 1.2, bullet: 210, fire: [1.6, 2.2], approach: 10, types: { basic: 0.4, burst: 0.3, fast: 0.3 } },
+    { maxE: 5, spawn: 1.1, bullet: 225, fire: [1.5, 2.0], approach: 11, types: { basic: 0.35, burst: 0.3, fast: 0.35 } },
+    { maxE: 6, spawn: 1.0, bullet: 240, fire: [1.4, 1.9], approach: 12, types: { basic: 0.3, burst: 0.3, fast: 0.4 } },
+    { maxE: 7, spawn: 0.9, bullet: 255, fire: [1.3, 1.8], approach: 13, types: { basic: 0.3, burst: 0.3, fast: 0.4 } },
+  ],
+  overtime: { bulletMul: 0.15, fireMul: 0.85, minFire: 0.6, maxE: 12 }, // 마지막 단계 이후 단계마다 탄속 +15%, 발사 간격 ×0.85
+  fx: { hitstopNormal: 0.04, hitstopPerfect: 0.09, hitstopHurt: 0.12, shakeHurt: 12, shakePerfect: 5, deathFreeze: 0.9, popupTime: 0.7 },
+  overDelay: 0.6,
+  colors: { bg: '#08070f', ring: '#17152a', core: '#6ff', shield: '#3ff', ref: '#e8ffff', perfect: '#ffe14a', text: '#eef', hurt: '#ff3b3b' },
+};
+
+// ===================== 기본 =====================
+const W = CONFIG.W, H = CONFIG.H, CX = CONFIG.center.x, CY = CONFIG.center.y, SR = CONFIG.shield.r;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const qs = new URLSearchParams(location.search);
+const urlSeed = qs.has('seed') ? (parseInt(qs.get('seed'), 10) >>> 0) : null;
+let debug = qs.get('debug') === '1', bot = qs.get('bot') === '1';
+let showHit = true, invincible = false, speedMul = 1, dbgPaused = false, stepReq = false;
+const BOT = { lead: 0.03, jitter: 0.0 }; // 봇이 탄 도착 몇 초 전에 누르는지(+무작위 폭)
+let scale = 1, dpr = 1;
+
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const TAU = Math.PI * 2;
+const angDiff = (a, b) => { let d = (a - b) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
+
+function loadBest() { try { return parseInt(localStorage.getItem('parry_best') || '0', 10) || 0; } catch (e) { return 0; } }
+function saveBest(v) { try { localStorage.setItem('parry_best', String(v)); } catch (e) { } }
+let best = loadBest();
+
+// ===================== 소리 =====================
+let ac = null;
+function initAudio() { if (ac) { if (ac.state === 'suspended') ac.resume(); return; } try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { ac = null; } }
+function beep(freq, dur, type = 'square', vol = 0.08, slide = 0, delay = 0) {
+  if (!ac) return;
+  try {
+    const t = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) { }
+}
+const sfx = {
+  swing: () => beep(900, 0.05, 'triangle', 0.03, -400),
+  parry: () => { beep(1200, 0.08, 'square', 0.07, 400); },
+  perfect: () => { beep(1600, 0.06, 'square', 0.08); beep(2400, 0.14, 'square', 0.07, 0, 0.05); },
+  guard: () => beep(220, 0.06, 'square', 0.05),
+  kill: c => { beep(Math.min(300 + c * 60, 1400), 0.12, 'sawtooth', 0.07, -150); },
+  cancel: () => beep(700, 0.04, 'triangle', 0.04),
+  hurt: () => { beep(160, 0.35, 'sawtooth', 0.12, -100); },
+  fire: () => beep(500, 0.03, 'triangle', 0.02),
+  die: () => { beep(200, 0.6, 'sawtooth', 0.12, -170); beep(80, 0.8, 'square', 0.08, -40); },
+  start: () => beep(660, 0.1, 'square', 0.06, 300),
+  item: () => { beep(880, 0.06, 'triangle', 0.07); beep(1320, 0.1, 'triangle', 0.07, 0, 0.06); },
+  levelup: () => { beep(523, 0.1, 'square', 0.06); beep(659, 0.1, 'square', 0.06, 0, 0.09); beep(784, 0.18, 'square', 0.06, 0, 0.18); },
+  pick: () => beep(1046, 0.12, 'triangle', 0.07),
+  skill: () => { beep(300, 0.4, 'sawtooth', 0.07, 900); beep(1500, 0.2, 'square', 0.05, 0, 0.1); },
+};
+
+// ===================== 상태 =====================
+let state = 'title'; // title | play | dying | over
+let G = null, overT = 0, titleT = 0, autoPaused = false;
+const runs = []; window.__runs = runs;
+
+function newRun() {
+  const seed = urlSeed !== null ? urlSeed : (Math.random() * 1e9) >>> 0;
+  G = {
+    seed, rng: mulberry32(seed), botRng: mulberry32(seed ^ 0x9e3779b9), t: 0, score: 0,
+    enemies: [], bullets: [], parts: [], popups: [], rings: [],
+    spawnT: 0.8, levelOffset: G ? G.levelOffset : 0,
+    hp: CONFIG.core.hp, hurtT: 0, flash: 0,
+    shAng: -Math.PI / 2, shTarget: -Math.PI / 2,
+    parryT: 99, parryCD: 0,
+    combo: 0, maxCombo: 0, comboT: 0,
+    kills: 0, perfects: 0, parries: 0, guards: 0, whiffs: 0,
+    items: [], slowT: 0, slowMul: 1, autoT: 0,
+    xp: 0, plv: 1, xpNeed: CONFIG.xp.base, pending: 0, choosing: null, choiceIdx: 0, choiceLock: 0,
+    up: { arc: 0, window: 0, hp: 0, split: 0, pierce: 0, combo: 0 }, skill: null, gauge: 0, skillUses: 0, itemsGot: 0,
+    hitstop: 0, shake: 0, cause: null, dyingT: 0, newBest: false,
+  };
+}
+newRun();
+function startGame() { newRun(); state = 'play'; autoPaused = false; parryReq = false; sfx.start(); }
+
+function level() { return Math.max(0, Math.floor(G.t / CONFIG.levelTime) + G.levelOffset); }
+const levelCache = [];
+function levelParams(lv) {
+  if (levelCache[lv]) return levelCache[lv];
+  const T = CONFIG.levels, O = CONFIG.overtime, last = T.length - 1;
+  if (lv <= last) return (levelCache[lv] = T[lv]);
+  const e = lv - last, b = T[last], f = Math.pow(O.fireMul, e);
+  return (levelCache[lv] = Object.assign({}, b, {
+    bullet: b.bullet * (1 + O.bulletMul * e),
+    fire: [Math.max(O.minFire, b.fire[0] * f), Math.max(O.minFire + 0.3, b.fire[1] * f)],
+    maxE: Math.min(O.maxE, b.maxE + e),
+  }));
+}
+const UPC = CONFIG.upgrades;
+function arcNow() { return CONFIG.shield.arc + G.up.arc * UPC.arc.add; }
+function windowNow() { return CONFIG.parry.window + G.up.window * UPC.window.add; }
+function perfectNow() { return CONFIG.parry.perfect + G.up.window * UPC.window.perf; }
+function maxHp() { return CONFIG.core.hp + G.up.hp; }
+function comboWindow() { return CONFIG.score.comboWindow + G.up.combo * UPC.combo.add; }
+const UPDEF = {
+  arc: { name: '넓은 방패', short: '방패', desc: '방패 각도 +10°' },
+  window: { name: '느긋한 손', short: '판정', desc: '판정 +0.02초, PERFECT +0.01초' },
+  hp: { name: '강철 코어', short: '체력', desc: '최대 체력 +1, 바로 1 회복' },
+  split: { name: '갈래 반사', short: '갈래', desc: '튕겨낸 탄 양옆으로 탄 2발 추가' },
+  pierce: { name: '관통 반사', short: '관통', desc: '일반 튕김도 적 1마리 더 관통' },
+  combo: { name: '여유', short: '여유', desc: '연속 유지 시간 +1초' },
+};
+const SKILLS = {
+  nova: { name: '전방위 반사', icon: 'N', desc: '모든 적 탄을 PERFECT로 반사' },
+  slow: { name: '시간 감속', icon: 'S', desc: '4초 동안 적과 적 탄이 35% 속도' },
+  auto: { name: '자동 방패', icon: 'A', desc: '4초 동안 360° 방패, 자동 튕김' },
+};
+function mult() { const s = CONFIG.score; return Math.min(s.multMax, 1 + G.combo * s.comboStep); }
+
+// ===================== 적 =====================
+function edgeRadius(a) {
+  const E = CONFIG.enemy, dx = Math.cos(a), dy = Math.sin(a);
+  let t = Infinity;
+  if (dx > 1e-6) t = Math.min(t, (W - E.edgeMargin - CX) / dx);
+  if (dx < -1e-6) t = Math.min(t, (E.edgeMargin - CX) / dx);
+  if (dy > 1e-6) t = Math.min(t, (H - E.edgeMargin - CY) / dy);
+  if (dy < -1e-6) t = Math.min(t, (E.topMargin - CY) / dy);
+  return Math.min(t, E.maxDist);
+}
+function pickType(types) {
+  let r = G.rng() * (types.basic + types.burst + types.fast);
+  if ((r -= types.basic) < 0) return 'basic';
+  if ((r -= types.burst) < 0) return 'burst';
+  return 'fast';
+}
+function spawnEnemy(forceType) {
+  const L = levelParams(level()), E = CONFIG.enemy;
+  const type = forceType || pickType(L.types);
+  let ang = 0;
+  for (let i = 0; i < 8; i++) { // 다른 적과 너무 붙지 않게
+    ang = G.rng() * TAU;
+    if (G.enemies.every(e => Math.abs(angDiff(e.ang, ang)) > E.minAngleGap)) break;
+  }
+  G.enemies.push({
+    type, ang, dist: edgeRadius(ang), r: E.r, appear: E.appear,
+    fireT: E.appear + lerp(L.fire[0], L.fire[1], G.rng()) * 0.6,
+    burstLeft: 0, burstT: 0, orbit: (G.rng() < 0.5 ? -1 : 1) * E.orbit * (0.5 + G.rng()), dead: false,
+  });
+}
+const ePos = e => ({ x: CX + Math.cos(e.ang) * e.dist, y: CY + Math.sin(e.ang) * e.dist });
+
+function fireBullet(e, L) {
+  const T = CONFIG.enemy.types[e.type], p = ePos(e), sp = L.bullet * T.speedMul;
+  const dx = CX - p.x, dy = CY - p.y, d = Math.hypot(dx, dy) || 1;
+  G.bullets.push({ x: p.x, y: p.y, vx: dx / d * sp, vy: dy / d * sp, r: CONFIG.bullet.r, type: e.type, src: e, ref: false, perfect: false, dead: false, botLead: BOT.lead + G.botRng() * BOT.jitter });
+  sfx.fire();
+}
+
+// ===================== 효과 =====================
+function burst(x, y, n, color, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, s = spd * (0.3 + Math.random() * 0.7);
+    G.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, t: 0, life: 0.3 + Math.random() * 0.4, color });
+  }
+}
+function popup(x, y, text, color, size = 16) { G.popups.push({ x, y, text, color, size, t: 0 }); }
+
+// ===================== 업데이트 =====================
+let keys = { left: false, right: false, up: false, down: false }, parryReq = false, skillReq = false, aimMode = 'keys', pointerAng = null;
+
+function update(dt) {
+  titleT += dt;
+  for (const q of G.parts) { q.t += dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 0.95; q.vy *= 0.95; }
+  G.parts = G.parts.filter(q => q.t < q.life);
+  for (const q of G.popups) { q.t += dt; q.y -= 30 * dt; }
+  G.popups = G.popups.filter(q => q.t < CONFIG.fx.popupTime);
+  for (const q of G.rings) q.t += dt;
+  G.rings = G.rings.filter(q => q.t < q.life);
+  G.shake = Math.max(0, G.shake - dt * 40);
+  G.flash = Math.max(0, G.flash - dt * 3);
+
+  if (state === 'play') {
+    if (G.choosing) { G.choiceLock -= dt; if (bot && G.choiceLock <= 0) pickChoice(Math.floor(G.botRng() * G.choosing.length)); return; } // 레벨 업 선택 중 정지
+    if (G.hitstop > 0) { G.hitstop -= dt; return; }   // 히트스톱: 세계만 멈춤
+    updatePlay(dt);
+  } else if (state === 'dying') { G.dyingT -= dt; if (G.dyingT <= 0) { state = 'over'; overT = 0; } }
+  else if (state === 'over') { overT += dt; if (bot && overT > 1.0) startGame(); }
+}
+
+function updatePlay(dt) {
+  const L = levelParams(level()), S = CONFIG.shield, PR = CONFIG.parry;
+  G.t += dt;
+  G.hurtT = Math.max(0, G.hurtT - dt);
+  G.slowT = Math.max(0, G.slowT - dt); G.autoT = Math.max(0, G.autoT - dt);
+  const wdt = dt * (G.slowT > 0 ? G.slowMul : 1);   // 감속: 적·적 탄·아이템·생성 타이머에만 적용
+
+  // --- 조준 ---
+  if (bot) {
+    const b = botThink(); G.shTarget = b.ang; if (b.parry) parryReq = true;
+    if (G.skill && G.gauge >= 1 && G.bullets.filter(x => !x.ref).length >= 2) skillReq = true;
+  } else if (aimMode === 'keys') {
+    const dx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0), dy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+    if (dx || dy) G.shTarget = Math.atan2(dy, dx);
+  } else if (pointerAng !== null) { G.shTarget = pointerAng; G.shAng = pointerAng; }
+  const dA = angDiff(G.shTarget, G.shAng);
+  G.shAng += clamp(dA, -S.rotSpeed * dt, S.rotSpeed * dt);
+
+  // --- 튕겨내기 입력 ---
+  G.parryT += dt; G.parryCD = Math.max(0, G.parryCD - dt);
+  if (parryReq) {
+    parryReq = false;
+    if (G.parryCD <= 0) { G.parryT = 0; G.parryCD = PR.cooldown; sfx.swing(); }
+  }
+  if (skillReq) { skillReq = false; useSkill(); }
+  const parryOn = G.parryT <= windowNow();
+
+  // --- 적 생성·이동·발사 ---
+  G.spawnT -= wdt;
+  if (G.spawnT <= 0) {
+    if (G.enemies.length < L.maxE) spawnEnemy();
+    G.spawnT = L.spawn * (0.8 + G.rng() * 0.4);
+  }
+  for (const e of G.enemies) {
+    if (e.appear > 0) { e.appear -= wdt; continue; }
+    e.ang += e.orbit * wdt;
+    e.dist = Math.min(e.dist - L.approach * wdt, edgeRadius(e.ang));
+    if (e.dist <= SR + e.r) { e.dead = true; const p = ePos(e); burst(p.x, p.y, 20, CONFIG.enemy.types[e.type].color, 200); hurt('contact'); if (state !== 'play') return; continue; }
+    if (e.burstLeft > 0) {
+      e.burstT -= wdt;
+      if (e.burstT <= 0) { fireBullet(e, L); e.burstLeft--; e.burstT = CONFIG.enemy.types[e.type].gap; }
+    } else {
+      e.fireT -= wdt;
+      if (e.fireT <= 0) { e.burstLeft = CONFIG.enemy.types[e.type].shots; e.burstT = 0; e.fireT = lerp(L.fire[0], L.fire[1], G.rng()); }
+    }
+  }
+
+  // --- 탄 ---
+  const coreHit = CONFIG.core.r;
+  for (const b of G.bullets) {
+    if (b.dead) continue;
+    const bdt = b.ref ? dt : wdt;
+    b.x += b.vx * bdt; b.y += b.vy * bdt;
+    if (!b.ref) {
+      // 적 탄은 코어 중심을 향해 곧게 날아오므로, 거리·각도를 '날아온 방향' 기준으로 잰다.
+      // (위치 기준이면 아주 빠른 탄이 한 프레임에 중심을 지나칠 때 각도가 뒤집히고 거리도 다시 커진다)
+      const sp = Math.hypot(b.vx, b.vy) || 1, ux = -b.vx / sp, uy = -b.vy / sp;
+      const d = (b.x - CX) * ux + (b.y - CY) * uy;   // 날아온 쪽으로 잰 남은 거리(중심을 지나면 음수)
+      // 방패 반지름을 처음 넘은 프레임에는 코어 안쪽까지 들어왔어도 반드시 방패 검사(빠른 탄이 한 프레임에 건너뛰는 것 방지)
+      if (d <= SR + b.r && (d > coreHit + b.r || !b.seen)) {
+        b.seen = true;
+        const a = Math.atan2(uy, ux);
+        if (G.autoT > 0 || Math.abs(angDiff(a, G.shAng)) <= arcNow() / 2 + b.r / SR) {
+          if (G.autoT > 0) reflect(b, false);
+          else if (parryOn) reflect(b, G.parryT <= perfectNow());
+          else { b.dead = true; G.guards++; burst(b.x, b.y, 5, '#888', 90); sfx.guard(); }
+          continue;
+        }
+      }
+      if (d <= coreHit + b.r) {
+        b.dead = true;
+        if (G.hurtT <= 0 && !invincible) { hurt(b.type); if (state !== 'play') return; }
+      }
+    } else {
+      // 튕겨낸 탄: 적과 적 탄을 부순다
+      for (const e of G.enemies) {
+        if (e.dead || e.appear > 0) continue;
+        const p = ePos(e);
+        if (Math.hypot(b.x - p.x, b.y - p.y) < e.r + b.r) { killEnemy(e, b); if (!b.perfect) { if (b.pierceLeft > 0) b.pierceLeft--; else { b.dead = true; break; } } }
+      }
+      if (b.dead) continue;
+      for (const o of G.bullets) {
+        if (o.dead || o.ref) continue;
+        if (Math.hypot(b.x - o.x, b.y - o.y) < b.r + o.r + 2) {
+          o.dead = true; const m = mult(); G.score += Math.round(CONFIG.score.cancel * m);
+          burst(o.x, o.y, 6, CONFIG.colors.ref, 120); sfx.cancel();
+        }
+      }
+      if (b.x < -20 || b.x > W + 20 || b.y < -20 || b.y > H + 20) b.dead = true;
+    }
+  }
+  // --- 아이템: 코어 쪽으로 날아옴. 방패 범위 안에서 닿으면 획득, 코어까지 오면 사라짐 ---
+  const IT = CONFIG.items;
+  for (const it of G.items) {
+    if (it.dead) continue;
+    const dx = CX - it.x, dy = CY - it.y, d = Math.hypot(dx, dy) || 1;
+    it.x += dx / d * IT.speed * wdt; it.y += dy / d * IT.speed * wdt; it.t += dt;
+    const nd = Math.hypot(it.x - CX, it.y - CY);
+    if (nd <= SR + it.r) {
+      const a = Math.atan2(it.y - CY, it.x - CX);
+      if (G.autoT > 0 || Math.abs(angDiff(a, G.shAng)) <= arcNow() / 2 + it.r / SR) { it.dead = true; collectItem(it); }
+      else if (nd <= CONFIG.core.r + it.r) { it.dead = true; popup(it.x, it.y - 14, '놓침', '#888', 13); burst(it.x, it.y, 6, '#666', 60); }
+    }
+  }
+  G.items = G.items.filter(it => !it.dead);
+  G.bullets = G.bullets.filter(b => !b.dead);
+  G.enemies = G.enemies.filter(e => !e.dead);
+
+  // --- 콤보 ---
+  if (G.combo > 0) { G.comboT -= dt; if (G.comboT <= 0) G.combo = 0; }
+  if (G.pending > 0 && !G.choosing && state === 'play') openChoice();
+}
+
+function reflect(b, perfect) {
+  const PR = CONFIG.parry, sp = Math.hypot(b.vx, b.vy) * (perfect ? PR.perfectMul : PR.normalMul);
+  let tx, ty;
+  if (b.src && !b.src.dead) { const p = ePos(b.src); tx = p.x; ty = p.y; }   // 쏜 적에게 되돌려 보냄
+  else { tx = b.x + (b.x - CX); ty = b.y + (b.y - CY); }                      // 쏜 적이 없으면 바깥으로
+  const dx = tx - b.x, dy = ty - b.y, d = Math.hypot(dx, dy) || 1;
+  b.vx = dx / d * sp; b.vy = dy / d * sp; b.ref = true; b.perfect = perfect;
+  b.r = perfect ? 7 : 5;
+  G.parries++; G.parryCD = 0; // 성공하면 바로 다시 칠 수 있음
+  if (G.skill && G.autoT <= 0 && !G.novaNow) G.gauge = Math.min(1, G.gauge + (perfect ? CONFIG.skill.chargePerfect : CONFIG.skill.chargeParry));
+  b.pierceLeft = G.up.pierce;
+  if (G.up.split > 0) { // 갈래 반사: 양옆으로 1쌍씩
+    const base = Math.atan2(b.vy, b.vx), s2 = Math.hypot(b.vx, b.vy);
+    for (let i = 1; i <= G.up.split; i++) for (const sg of [-1, 1]) {
+      const a = base + sg * i * UPC.split.spread;
+      G.bullets.push({ x: b.x, y: b.y, vx: Math.cos(a) * s2, vy: Math.sin(a) * s2, r: 4, type: b.type, src: null, ref: true, perfect: false, dead: false, pierceLeft: 0, botLead: 0 });
+    }
+  }
+  G.rings.push({ x: b.x, y: b.y, t: 0, life: perfect ? 0.35 : 0.22, color: perfect ? CONFIG.colors.perfect : CONFIG.colors.ref, big: perfect });
+  if (perfect) {
+    G.perfects++; G.hitstop = CONFIG.fx.hitstopPerfect; G.shake = CONFIG.fx.shakePerfect;
+    popup(b.x, b.y - 18, 'PERFECT', CONFIG.colors.perfect, 18); sfx.perfect();
+    burst(b.x, b.y, 14, CONFIG.colors.perfect, 220);
+  } else {
+    G.hitstop = CONFIG.fx.hitstopNormal; sfx.parry(); burst(b.x, b.y, 8, CONFIG.colors.ref, 160);
+  }
+}
+
+function killEnemy(e, b) {
+  e.dead = true; G.kills++;
+  G.combo++; G.comboT = comboWindow(); if (G.combo > G.maxCombo) G.maxCombo = G.combo;
+  const m = mult(), gain = Math.round((CONFIG.score.kill + (b.perfect ? CONFIG.score.perfectBonus : 0)) * m);
+  G.score += gain;
+  const p = ePos(e), col = CONFIG.enemy.types[e.type].color;
+  burst(p.x, p.y, 24, col, 260);
+  G.rings.push({ x: p.x, y: p.y, t: 0, life: 0.3, color: col, big: true });
+  popup(p.x, p.y - 20, '+' + gain, b.perfect ? CONFIG.colors.perfect : '#fff', 15 + Math.min(10, G.combo));
+  sfx.kill(G.combo);
+  G.xp += b.perfect ? CONFIG.xp.perfect : CONFIG.xp.kill;
+  while (G.xp >= G.xpNeed) { G.xp -= G.xpNeed; G.plv++; G.xpNeed = CONFIG.xp.base + CONFIG.xp.step * (G.plv - 1); G.pending++; }
+  if (G.rng() < (b.perfect ? CONFIG.items.perfectDrop : CONFIG.items.drop)) spawnItem(p.x, p.y);
+}
+
+// ===================== 아이템·레벨 업·스킬 =====================
+function spawnItem(x, y) {
+  const T = CONFIG.items.types, ks = Object.keys(T); let tot = 0; for (const k of ks) tot += T[k].w;
+  let rr = G.rng() * tot, type = ks[0];
+  for (const k of ks) { if ((rr -= T[k].w) < 0) { type = k; break; } }
+  if (type === 'heal' && G.hp >= maxHp()) type = 'slow'; // 체력이 꽉 차 있으면 회복 대신 감속
+  G.items.push({ type, x, y, r: CONFIG.items.r, t: 0, dead: false });
+}
+function collectItem(it) {
+  G.itemsGot++; const col = CONFIG.items.types[it.type].color;
+  burst(it.x, it.y, 14, col, 180); G.rings.push({ x: it.x, y: it.y, t: 0, life: 0.3, color: col, big: true }); sfx.item();
+  if (it.type === 'heal') { G.hp = Math.min(maxHp(), G.hp + 1); popup(it.x, it.y - 16, '체력 +1', col, 16); }
+  else if (it.type === 'slow') { G.slowT = CONFIG.items.slowTime; G.slowMul = CONFIG.items.slowMul; popup(it.x, it.y - 16, '감속!', col, 16); }
+  else if (it.type === 'bomb') {
+    popup(CX, CY - 80, '폭탄!', col, 24); G.shake = 10; G.hitstop = 0.08;
+    for (const b of G.bullets) if (!b.ref && !b.dead) { b.dead = true; burst(b.x, b.y, 5, col, 120); }
+    for (const e of G.enemies) if (!e.dead && e.appear <= 0) killEnemy(e, { perfect: false });
+    G.rings.push({ x: CX, y: CY, t: 0, life: 0.5, color: col, huge: true });
+  }
+}
+function openChoice() {
+  const opts = [];
+  for (const id in UPDEF) if (G.up[id] < UPC[id].max) opts.push({ kind: 'up', id });
+  for (const id in SKILLS) if (G.skill !== id) opts.push({ kind: 'skill', id });
+  for (let i = opts.length - 1; i > 0; i--) { const j = Math.floor(G.rng() * (i + 1)); const t = opts[i]; opts[i] = opts[j]; opts[j] = t; }
+  G.choosing = opts.slice(0, 3); G.choiceIdx = 0; G.choiceLock = 0.35; G.pending--;
+  parryReq = false; skillReq = false; sfx.levelup();
+}
+function pickChoice(i) {
+  if (!G.choosing || G.choiceLock > 0 || i < 0 || i >= G.choosing.length) return;
+  const o = G.choosing[i];
+  if (o.kind === 'up') { G.up[o.id]++; if (o.id === 'hp') G.hp = Math.min(maxHp(), G.hp + 1); }
+  else { G.skill = o.id; G.gauge = Math.max(G.gauge, 0.5); }
+  G.choosing = null; sfx.pick();
+  if (G.pending > 0) openChoice();
+}
+function useSkill() {
+  if (!G.skill || G.gauge < 1) return;
+  G.gauge = 0; G.skillUses++;
+  const K = CONFIG.skill;
+  if (G.skill === 'nova') {
+    G.novaNow = true;
+    for (const b of G.bullets) if (!b.ref && !b.dead) reflect(b, true);
+    G.novaNow = false;
+    G.rings.push({ x: CX, y: CY, t: 0, life: 0.5, color: CONFIG.colors.perfect, huge: true });
+  } else if (G.skill === 'slow') { G.slowT = K.slow.time; G.slowMul = K.slow.mul; }
+  else if (G.skill === 'auto') { G.autoT = K.auto.time; }
+  G.shake = 6; popup(CX, CY - 80, SKILLS[G.skill].name + '!', '#fff', 22); sfx.skill();
+}
+
+function hurt(cause) {
+  if (invincible || G.hurtT > 0) return;
+  G.hp--; G.hurtT = CONFIG.core.hurtInv; G.flash = 1; G.shake = CONFIG.fx.shakeHurt; G.hitstop = CONFIG.fx.hitstopHurt;
+  G.combo = 0;
+  for (const b of G.bullets) if (!b.ref && !b.dead) { b.dead = true; burst(b.x, b.y, 4, '#f66', 80); } // 맞으면 화면의 적 탄 제거(연속 피격 방지)
+  burst(CX, CY, 20, CONFIG.colors.hurt, 240); sfx.hurt();
+  if (G.hp <= 0) die(cause);
+}
+
+function die(cause) {
+  state = 'dying'; G.cause = cause; G.dyingT = CONFIG.fx.deathFreeze; G.shake = 16;
+  burst(CX, CY, 50, CONFIG.colors.core, 340); sfx.die();
+  const sc = Math.floor(G.score);
+  if (sc > best) { best = sc; G.newBest = true; saveBest(best); }
+  const rec = { seed: G.seed, time: +G.t.toFixed(2), score: sc, cause, level: level() + 1, kills: G.kills, perfects: G.perfects, parries: G.parries, guards: G.guards, maxCombo: G.maxCombo, plv: G.plv, items: G.itemsGot, skill: G.skill, skillUses: G.skillUses, up: Object.entries(G.up).filter(e => e[1]).map(e => e[0] + e[1]).join(' '), bot };
+  runs.push(rec);
+  try { console.log('[PARRY] 판 종료', JSON.stringify(rec)); } catch (e) { }
+}
+
+// ===================== 자동 플레이 봇(테스트용) =====================
+function botThink() {
+  let tgt = null, bt = Infinity;
+  for (const b of G.bullets) {
+    if (b.ref || b.dead) continue;
+    const d = Math.hypot(b.x - CX, b.y - CY), t = (d - (SR + b.r)) / Math.hypot(b.vx, b.vy);
+    if (t > -0.05 && t < bt) { bt = t; tgt = b; }
+  }
+  if (!tgt) { // 쏠 준비 중인 적 쪽을 미리 본다
+    let e0 = null, ft = Infinity;
+    for (const e of G.enemies) if (e.fireT < ft) { ft = e.fireT; e0 = e; }
+    return { ang: e0 ? e0.ang : G.shTarget, parry: false };
+  }
+  const ang = Math.atan2(tgt.y - CY, tgt.x - CX);
+  return { ang, parry: bt <= tgt.botLead && Math.abs(angDiff(G.shAng, ang)) < arcNow() / 2 };
+}
+
+// ===================== 그리기 =====================
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  cv.style.width = (W * scale) + 'px'; cv.style.height = (H * scale) + 'px';
+  cv.width = Math.round(W * scale * dpr); cv.height = Math.round(H * scale * dpr);
+}
+window.addEventListener('resize', resize); resize();
+
+function text(s, x, y, size, color, align = 'center', weight = 'bold') {
+  ctx.font = `${weight} ${size}px system-ui, -apple-system, "Malgun Gothic", sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function tri(x, y, r, a) {
+  ctx.beginPath();
+  ctx.moveTo(x + Math.cos(a) * r * 1.3, y + Math.sin(a) * r * 1.3);
+  ctx.lineTo(x + Math.cos(a + 2.4) * r, y + Math.sin(a + 2.4) * r);
+  ctx.lineTo(x + Math.cos(a - 2.4) * r, y + Math.sin(a - 2.4) * r);
+  ctx.closePath(); ctx.fill();
+}
+
+let fps = 60, fpsAcc = 0, fpsN = 0;
+function render() {
+  const C = CONFIG.colors, S = CONFIG.shield, E = CONFIG.enemy;
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+  ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  if (G.shake > 0) ctx.translate((Math.random() - 0.5) * G.shake, (Math.random() - 0.5) * G.shake);
+
+  // 배경 동심원
+  ctx.strokeStyle = C.ring; ctx.lineWidth = 1;
+  for (let r = 60; r < 400; r += 50) { ctx.beginPath(); ctx.arc(CX, CY, r, 0, TAU); ctx.stroke(); }
+
+  const playing = state === 'play' || state === 'dying';
+  // 적
+  for (const e of G.enemies) {
+    const p = ePos(e), T = E.types[e.type];
+    const charging = e.appear <= 0 && e.burstLeft === 0 && e.fireT < E.telegraph;
+    const k = charging ? 1 - e.fireT / E.telegraph : 0;
+    if (charging || e.burstLeft > 0) { // 발사 예고선
+      ctx.strokeStyle = T.color; ctx.globalAlpha = 0.15 + 0.45 * (e.burstLeft > 0 ? 1 : k); ctx.lineWidth = 1 + 2 * k;
+      ctx.setLineDash([4, 6]); ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(CX + Math.cos(e.ang) * SR, CY + Math.sin(e.ang) * SR); ctx.stroke(); ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+    ctx.globalAlpha = e.appear > 0 ? 1 - e.appear / E.appear : 1;
+    ctx.shadowColor = T.color; ctx.shadowBlur = 10 + 18 * k; ctx.fillStyle = T.color;
+    tri(p.x, p.y, e.r * (1 + 0.25 * k), e.ang + Math.PI);
+    if (e.type === 'burst') { ctx.fillStyle = C.bg; ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, TAU); ctx.fill(); }
+    if (e.type === 'fast') { ctx.strokeStyle = T.color; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(p.x, p.y, e.r + 5, 0, TAU); ctx.stroke(); }
+    ctx.globalAlpha = 1;
+  }
+  ctx.shadowBlur = 0;
+
+  // 탄
+  for (const b of G.bullets) {
+    if (b.ref) {
+      const col = b.perfect ? C.perfect : C.ref;
+      ctx.strokeStyle = col; ctx.globalAlpha = 0.5; ctx.lineWidth = b.r; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(b.x, b.y); ctx.lineTo(b.x - b.vx * 0.05, b.y - b.vy * 0.05); ctx.stroke(); ctx.globalAlpha = 1;
+      ctx.shadowColor = col; ctx.shadowBlur = 14; ctx.fillStyle = col;
+    } else { const col = E.types[b.type].color; ctx.shadowColor = col; ctx.shadowBlur = 10; ctx.fillStyle = col; }
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU); ctx.fill();
+    if (!b.ref) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(b.x, b.y, 2, 0, TAU); ctx.fill(); }
+  }
+  ctx.shadowBlur = 0;
+
+  // 아이템
+  for (const it of G.items) {
+    const col = CONFIG.items.types[it.type].color, pulse = 1 + Math.sin(it.t * 10) * 0.12;
+    ctx.shadowColor = col; ctx.shadowBlur = 14; ctx.strokeStyle = col; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(it.x, it.y, it.r * pulse, 0, TAU); ctx.stroke();
+    ctx.fillStyle = col; ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.beginPath();
+    if (it.type === 'heal') { ctx.moveTo(it.x - 4, it.y); ctx.lineTo(it.x + 4, it.y); ctx.moveTo(it.x, it.y - 4); ctx.lineTo(it.x, it.y + 4); ctx.stroke(); }
+    else if (it.type === 'bomb') { ctx.arc(it.x, it.y, 4, 0, TAU); ctx.fill(); }
+    else { ctx.moveTo(it.x, it.y); ctx.lineTo(it.x, it.y - 5); ctx.moveTo(it.x, it.y); ctx.lineTo(it.x + 4, it.y); ctx.stroke(); }
+  }
+  ctx.shadowBlur = 0;
+
+  // 코어
+  if (state !== 'over' && !(state === 'dying')) {
+    const blink = G.hurtT > 0 && Math.floor(G.hurtT * 16) % 2 === 0;
+    if (!blink) {
+      ctx.shadowColor = C.core; ctx.shadowBlur = 20; ctx.fillStyle = C.core;
+      ctx.beginPath(); ctx.arc(CX, CY, CONFIG.core.r, 0, TAU); ctx.fill(); ctx.shadowBlur = 0;
+      ctx.fillStyle = C.bg; ctx.beginPath(); ctx.arc(CX, CY, CONFIG.core.r - 5, 0, TAU); ctx.fill();
+      for (let i = 0; i < maxHp(); i++) { // 체력 표시: 코어 안의 점
+        const a = -Math.PI / 2 + i * TAU / maxHp();
+        ctx.fillStyle = i < G.hp ? C.core : '#333'; ctx.beginPath(); ctx.arc(CX + Math.cos(a) * 5, CY + Math.sin(a) * 5, 2.2, 0, TAU); ctx.fill();
+      }
+    }
+    // 방패
+    const on = G.parryT <= windowNow() || G.autoT > 0;
+    const a0 = state === 'title' ? titleT * 1.5 : G.shAng;
+    ctx.shadowColor = on ? '#fff' : C.shield; ctx.shadowBlur = on ? 24 : 12;
+    ctx.strokeStyle = on ? '#fff' : C.shield; ctx.globalAlpha = (state === 'play' && G.parryCD > 0 && !on) ? 0.55 : 1;
+    ctx.lineWidth = on ? 9 : 6; ctx.lineCap = 'round';
+    const arcW = G.autoT > 0 ? TAU : arcNow();
+    ctx.beginPath(); ctx.arc(CX, CY, SR, a0 - arcW / 2, a0 + arcW / 2); ctx.stroke();
+    ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+  }
+
+  // 링·파티클·팝업
+  for (const q of G.rings) { const k = q.t / q.life; ctx.globalAlpha = 1 - k; ctx.strokeStyle = q.color; ctx.lineWidth = 3 * (1 - k) + 1; ctx.beginPath(); ctx.arc(q.x, q.y, 6 + k * (q.huge ? 320 : q.big ? 46 : 26), 0, TAU); ctx.stroke(); }
+  ctx.globalAlpha = 1;
+  for (const q of G.parts) { ctx.globalAlpha = 1 - q.t / q.life; ctx.fillStyle = q.color; ctx.fillRect(q.x - 2, q.y - 2, 4, 4); }
+  ctx.globalAlpha = 1;
+  for (const q of G.popups) { ctx.globalAlpha = 1 - q.t / CONFIG.fx.popupTime; text(q.text, q.x, q.y, q.size, q.color); }
+  ctx.globalAlpha = 1;
+
+  if (debug && showHit) {
+    ctx.strokeStyle = '#0f0'; ctx.lineWidth = 1;
+    for (const e of G.enemies) { const p = ePos(e); ctx.beginPath(); ctx.arc(p.x, p.y, e.r, 0, TAU); ctx.stroke(); }
+    for (const b of G.bullets) { ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU); ctx.stroke(); }
+    ctx.beginPath(); ctx.arc(CX, CY, CONFIG.core.r, 0, TAU); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,0,0.6)'; ctx.beginPath(); ctx.arc(CX, CY, SR, G.shAng - arcNow() / 2, G.shAng + arcNow() / 2); ctx.stroke();
+  }
+  ctx.restore();
+  if (G.slowT > 0 && playing) { ctx.fillStyle = 'rgba(80,150,255,0.10)'; ctx.fillRect(0, 0, W, H); }
+  if (G.flash > 0) { ctx.fillStyle = `rgba(255,40,40,${0.35 * G.flash})`; ctx.fillRect(0, 0, W, H); }
+
+  // HUD
+  if (playing) {
+    text(String(Math.floor(G.score)), 14, 26, 24, C.text, 'left');
+    text('BEST ' + best, W - 14, 22, 13, '#889', 'right');
+    text('단계 ' + (level() + 1), W - 14, 40, 13, '#889', 'right');
+    // 경험치 바·레벨
+    ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.fillRect(0, H - 5, W, 5);
+    ctx.fillStyle = '#b77bff'; ctx.fillRect(0, H - 5, W * G.xp / G.xpNeed, 5);
+    text('Lv ' + G.plv, 10, H - 18, 13, '#d9b8ff', 'left');
+    const ups = Object.keys(UPDEF).filter(k => G.up[k]).map(k => UPDEF[k].short + G.up[k]).join(' · ');
+    if (ups) text(ups, 48, H - 18, 11, '#99a', 'left', 'normal');
+    if (G.slowT > 0) text('감속 ' + G.slowT.toFixed(1), W / 2, 92, 14, '#7bf');
+    if (G.autoT > 0) text('자동 방패 ' + G.autoT.toFixed(1), W / 2, 92, 14, '#fff');
+    // 스킬 버튼
+    if (G.skill) {
+      const B = CONFIG.skill.btn, full = G.gauge >= 1;
+      ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.beginPath(); ctx.arc(B.x, B.y, B.r, 0, TAU); ctx.fill();
+      ctx.strokeStyle = full ? '#d9a6ff' : 'rgba(217,166,255,0.5)'; ctx.lineWidth = full ? 4 : 3;
+      if (full) { ctx.shadowColor = '#d9a6ff'; ctx.shadowBlur = 10 + Math.sin(titleT * 8) * 6; }
+      ctx.beginPath(); ctx.arc(B.x, B.y, B.r, -Math.PI / 2, -Math.PI / 2 + TAU * G.gauge); ctx.stroke(); ctx.shadowBlur = 0;
+      text(SKILLS[G.skill].icon, B.x, B.y, 22, full ? '#fff' : '#87a');
+      text(SKILLS[G.skill].name, B.x, B.y - B.r - 10, 11, full ? '#d9a6ff' : '#87a', 'center', 'normal');
+      text('Shift · X', B.x, B.y + B.r + 9, 10, '#667', 'center', 'normal');
+    }
+    if (G.combo > 0) {
+      text('x' + mult().toFixed(2).replace(/0$/, ''), 14, 54, 18, mult() > 1 ? C.perfect : C.text, 'left');
+      text(G.combo + ' 연속', 74, 55, 13, '#aab', 'left', 'normal');
+      ctx.fillStyle = 'rgba(255,225,74,0.7)'; ctx.fillRect(14, 68, 90 * (G.comboT / CONFIG.score.comboWindow), 3);
+    }
+  }
+  if (state === 'title') {
+    text('튕겨내', W / 2, 120, 54, C.shield);
+    text('P A R R Y', W / 2, 166, 17, '#ff4fd8');
+    text('날아오는 탄에 방패를 대고', W / 2, 470, 15, C.text, 'center', 'normal');
+    text('닿기 직전에 눌러 되돌려 보내라', W / 2, 492, 15, C.text, 'center', 'normal');
+    text('늦게 누를수록 PERFECT · 관통', W / 2, 514, 15, C.perfect, 'center', 'normal');
+    text('잡을수록 레벨 업 · 아이템은 방패로 받기', W / 2, 536, 15, '#d9b8ff', 'center', 'normal');
+    text('PC  마우스 조준 + 클릭 / 방향키 + Space · 스킬 Shift', W / 2, 564, 12, '#aab', 'center', 'normal');
+    text('모바일  탄이 오는 쪽을 탭 · 스킬은 오른쪽 아래 버튼', W / 2, 582, 12, '#aab', 'center', 'normal');
+    if (Math.floor(titleT * 2) % 2 === 0) text('클릭 · 탭 · Space로 시작', W / 2, 614, 16, C.text);
+    if (best > 0) text('BEST ' + best, W / 2, 200, 14, '#889');
+  }
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(8,7,15,0.78)'; ctx.fillRect(0, 0, W, H);
+    text('GAME OVER', W / 2, 170, 34, C.hurt);
+    text(String(Math.floor(G.score)), W / 2, 240, 48, C.text);
+    if (G.newBest) text('★ 최고 기록! ★', W / 2, 285, 18, C.perfect); else text('BEST ' + best, W / 2, 285, 15, '#889');
+    text(`생존 ${G.t.toFixed(1)}초 · 처치 ${G.kills} · PERFECT ${G.perfects}`, W / 2, 330, 13, '#aab', 'center', 'normal');
+    text(`최대 연속 ${G.maxCombo}`, W / 2, 350, 13, '#aab', 'center', 'normal');
+    const CAUSE = { basic: '분홍 기본 적의 탄', burst: '주황 연사 적의 탄', fast: '빨강 고속 적의 탄', contact: '코어까지 다가온 적' };
+    text(`Lv ${G.plv} · 아이템 ${G.itemsGot}개 · 스킬 ${G.skillUses}회`, W / 2, 370, 13, '#d9b8ff', 'center', 'normal');
+    text('마지막 피격: ' + (CAUSE[G.cause] || G.cause), W / 2, 394, 13, '#f88', 'center', 'normal');
+    if (overT > CONFIG.overDelay && Math.floor(overT * 2) % 2 === 0) text('클릭 · 탭 · Space로 다시', W / 2, 440, 17, C.text);
+  }
+  if (autoPaused && state === 'play') {
+    ctx.fillStyle = 'rgba(8,7,15,0.7)'; ctx.fillRect(0, 0, W, H);
+    text('일시정지', W / 2, H / 2 - 16, 28, C.text);
+    text('클릭 · 탭 · Space로 계속', W / 2, H / 2 + 20, 14, '#aab', 'center', 'normal');
+  }
+  if (state === 'play' && G.choosing) drawChoice();
+  if (debug) drawDebug();
+}
+
+const CARD = { x: 28, w: 304, h: 92, y0: 196, gap: 108 };
+function cardAt(p) {
+  if (!G.choosing || p.x < CARD.x || p.x > CARD.x + CARD.w) return -1;
+  for (let i = 0; i < G.choosing.length; i++) { const y = CARD.y0 + i * CARD.gap; if (p.y >= y && p.y <= y + CARD.h) return i; }
+  return -1;
+}
+function drawChoice() {
+  ctx.fillStyle = 'rgba(8,7,15,0.85)'; ctx.fillRect(0, 0, W, H);
+  text('레벨 업!  Lv ' + G.plv, W / 2, 140, 26, CONFIG.colors.perfect);
+  text('하나를 고르세요', W / 2, 170, 13, '#aab', 'center', 'normal');
+  G.choosing.forEach((o, i) => {
+    const y = CARD.y0 + i * CARD.gap, sel = i === G.choiceIdx, isSk = o.kind === 'skill', def = isSk ? SKILLS[o.id] : UPDEF[o.id];
+    ctx.fillStyle = sel ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.05)'; ctx.fillRect(CARD.x, y, CARD.w, CARD.h);
+    ctx.strokeStyle = isSk ? '#c89bff' : CONFIG.colors.shield; ctx.lineWidth = sel ? 3 : 1.5; ctx.strokeRect(CARD.x, y, CARD.w, CARD.h);
+    text(String(i + 1), CARD.x + 22, y + CARD.h / 2, 22, '#889');
+    text((isSk ? '스킬 · ' : '') + def.name, CARD.x + 48, y + 28, 18, isSk ? '#d9a6ff' : '#fff', 'left');
+    text(def.desc, CARD.x + 48, y + 54, 13, '#bbc', 'left', 'normal');
+    const sub = isSk ? (G.skill ? '지금 스킬(' + SKILLS[G.skill].name + ')과 교체' : '새 스킬 · 튕겨내기로 게이지 충전') : `Lv ${G.up[o.id]} → ${G.up[o.id] + 1}  (최대 ${UPC[o.id].max})`;
+    text(sub, CARD.x + 48, y + 76, 11, '#889', 'left', 'normal');
+  });
+  text('1·2·3 키  /  ↑↓ + Space  /  클릭·탭', W / 2, CARD.y0 + 3 * CARD.gap + 8, 12, '#889', 'center', 'normal');
+}
+
+function drawDebug() {
+  const lines = [
+    `FPS ${fps.toFixed(0)}  적 ${G.enemies.length}  탄 ${G.bullets.length}  PRT ${G.parts.length}`,
+    `LV ${level() + 1}${level() >= CONFIG.levels.length ? '(연장전)' : ''}  T ${G.t.toFixed(1)}s  SEED ${G.seed}`,
+    `SPD x${speedMul}${invincible ? '  무적' : ''}${bot ? '  BOT' : ''}${dbgPaused ? '  PAUSE' : ''}  튕김 ${G.parries} 가드 ${G.guards}`,
+  ];
+  if (runs.length) {
+    const n = runs.length, avg = runs.reduce((a, r) => a + r.time, 0) / n;
+    const causes = {}; runs.forEach(r => causes[r.cause] = (causes[r.cause] || 0) + 1);
+    lines.push(`판 ${n}  평균생존 ${avg.toFixed(1)}s  ` + Object.entries(causes).map(([k, v]) => k + ':' + v).join(' '));
+  }
+  lines.push('[I]무적 [1-4]속도 [P]정지 [N]1프레임 [ / ]레벨');
+  lines.push('[Q]기본 [W]연사 [E]고속 적 [R]회복 [T]폭탄 [Y]감속 아이템');
+  lines.push('[U]레벨업 [K]스킬 게이지 채움 [O]봇 [H]히트박스 [D]끄기');
+  const top = 76;
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(0, top, W, lines.length * 14 + 8);
+  lines.forEach((s, i) => text(s, 6, top + 11 + i * 14, 11, '#0f0', 'left', 'normal'));
+}
+
+// ===================== 입력 =====================
+function primaryAction() {
+  initAudio();
+  if (state === 'title') { startGame(); return true; }
+  if (state === 'over' && overT > CONFIG.overDelay) { startGame(); return true; }
+  if (state === 'play' && autoPaused) { autoPaused = false; return true; }
+  return false;
+}
+const KEYMAP = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' };
+window.addEventListener('keydown', e => {
+  const k = e.key;
+  if (KEYMAP[k] || k === ' ') e.preventDefault();
+  if (state === 'play' && G.choosing) { // 레벨 업 카드 고르기
+    if (e.repeat) return;
+    if (k >= '1' && k <= '3') pickChoice(+k - 1);
+    else if (k === 'ArrowUp' || k === 'ArrowLeft') G.choiceIdx = (G.choiceIdx + G.choosing.length - 1) % G.choosing.length;
+    else if (k === 'ArrowDown' || k === 'ArrowRight') G.choiceIdx = (G.choiceIdx + 1) % G.choosing.length;
+    else if (k === ' ' || k === 'Enter') pickChoice(G.choiceIdx);
+    return;
+  }
+  if (KEYMAP[k]) { keys[KEYMAP[k]] = true; aimMode = 'keys'; }
+  if (e.repeat) return;
+  if ((k === 'Shift' || k === 'x' || k === 'X') && state === 'play' && !autoPaused) skillReq = true;
+  if (k === ' ' || k === 'Enter' || k === 'z' || k === 'Z') { if (!primaryAction() && state === 'play') parryReq = true; }
+  const lk = k.toLowerCase();
+  if (lk === 'd') { debug = !debug; return; }
+  if (!debug) return;
+  if (lk === 'i') invincible = !invincible;
+  if (k >= '1' && k <= '4') speedMul = [0.25, 1, 2, 4][+k - 1];
+  if (lk === 'p') dbgPaused = !dbgPaused;
+  if (lk === 'n') stepReq = true;
+  if (k === ']') G.levelOffset++;
+  if (k === '[') G.levelOffset = Math.max(-50, G.levelOffset - 1);
+  if (lk === 'h') showHit = !showHit;
+  if (lk === 'o') bot = !bot;
+  if (state === 'play') {
+    if (lk === 'q') spawnEnemy('basic'); if (lk === 'w') spawnEnemy('burst'); if (lk === 'e') spawnEnemy('fast');
+    const dropAt = () => { const a = G.rng() * TAU, d = edgeRadius(a); return [CX + Math.cos(a) * d, CY + Math.sin(a) * d]; };
+    if (lk === 'r' || lk === 't' || lk === 'y') { const [x, y] = dropAt(); G.items.push({ type: { r: 'heal', t: 'bomb', y: 'slow' }[lk], x, y, r: CONFIG.items.r, t: 0, dead: false }); }
+    if (lk === 'u') G.pending++;
+    if (lk === 'k') G.gauge = 1;
+  }
+});
+window.addEventListener('keyup', e => { if (KEYMAP[e.key]) keys[KEYMAP[e.key]] = false; });
+
+function angFromEvent(e) {
+  const r = cv.getBoundingClientRect();
+  const x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
+  return Math.atan2(y - CY, x - CX);
+}
+let touchDown = false;
+window.addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse' || touchDown) { pointerAng = angFromEvent(e); aimMode = 'pointer'; }
+});
+function toLogical(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale }; }
+window.addEventListener('pointerdown', e => {
+  const pt = toLogical(e);
+  if (state === 'play' && G.choosing && !autoPaused) { const i = cardAt(pt); if (i >= 0) { G.choiceIdx = i; pickChoice(i); } return; }
+  if (e.button === 2) { if (state === 'play' && !autoPaused) skillReq = true; return; }   // 우클릭 = 스킬
+  if (e.button !== undefined && e.button > 0) return;
+  const B = CONFIG.skill.btn;
+  if (state === 'play' && !autoPaused && G.skill && Math.hypot(pt.x - B.x, pt.y - B.y) <= B.r + 8) { skillReq = true; return; } // 스킬 버튼
+  touchDown = e.pointerType !== 'mouse';
+  pointerAng = angFromEvent(e); aimMode = 'pointer';
+  if (state === 'play' && !autoPaused) { G.shAng = G.shTarget = pointerAng; parryReq = true; return; } // 탭한 방향으로 즉시 돌리고 튕겨내기
+  primaryAction();
+});
+window.addEventListener('pointerup', () => { touchDown = false; });
+window.addEventListener('pointercancel', () => { touchDown = false; });
+window.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+function pauseIfPlaying() { keys.left = keys.right = keys.up = keys.down = false; touchDown = false; if (state === 'play') autoPaused = true; }
+document.addEventListener('visibilitychange', () => { if (document.hidden) pauseIfPlaying(); });
+window.addEventListener('blur', pauseIfPlaying);
+
+// ===================== 루프 =====================
+let last = performance.now(), acc = 0;
+function frame(now) {
+  let ft = (now - last) / 1000; last = now;
+  if (ft > 0.25) ft = 0.25;
+  fpsAcc += ft; fpsN++; if (fpsAcc >= 0.5) { fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; }
+  const frozen = (debug && dbgPaused) || (autoPaused && state === 'play');
+  if (!frozen) acc += ft * (debug ? speedMul : 1);
+  else if (stepReq && debug) acc += CONFIG.STEP;
+  stepReq = false;
+  let n = 0;
+  while (acc >= CONFIG.STEP && n < 20) { update(CONFIG.STEP); acc -= CONFIG.STEP; n++; }
+  if (n >= 20) acc = 0;
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
