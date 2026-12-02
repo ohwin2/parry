@@ -14,6 +14,7 @@ canvas{display:block;position:absolute;left:50%;top:50%;transform:translate(-50%
 <canvas id="c"></canvas>
 <script>
 // 튕겨내 PARRY
+// v0.4.0 - 모바일 조작 개선: 터치 자동 조준(손을 떼면 가장 급한 탄을 바라봄, 누른 채 끌면 직접 조준), 탭 조준 보정(탭 방향 ±60° 안의 가장 급한 탄으로 자동 조준), 터치 판정 보너스(+0.04초, PERFECT +0.02초), 진동 피드백
 // v0.3.1 - 밸런스: 아이템 드롭 12/20%→7/11%, 회복 비중 0.6, 스킬 충전 0.08/0.20→0.05/0.12, 방패 성장 15°→10°, 판정 성장 0.03→0.02초, 경험치 증가폭 4→5, 연장전 강화(탄속 +15%, 발사 ×0.85, 적 최대 12)
 // v0.3.0 - 아이템 3종(회복·폭탄·감속, 방패로 받기), 경험치·레벨 업 카드(능력 향상 6종), 스킬 3종(게이지·Shift/X/우클릭/버튼)
 // v0.2.1 - BUG-002 수정: 고속 탄이 한 프레임에 방패 판정을 건너뛰던 문제(첫 진입 프레임 검사 + 날아온 방향 기준 거리·각도)
@@ -36,6 +37,7 @@ const CONFIG = {
     perfectMul: 2.6,       // PERFECT 탄 속도 배율(관통)
   },
   bullet: { r: 5 },
+  touch: { trackWithin: 1.2, holdAfterTap: 0.3, assist: 1.05, windowBonus: 0.04, perfectBonus: 0.02, vibrate: { parry: 12, perfect: 30, hurt: 80 } }, // 터치 전용: 조준 보정 각도(rad, ±60°), 판정 보너스(초), 진동(ms)
   items: {                // 적이 떨어뜨리고 코어 쪽으로 날아온다. 방패로 받아야 획득, 코어에 닿으면 사라짐
     drop: 0.07, perfectDrop: 0.11, speed: 60, r: 9, slowTime: 4, slowMul: 0.5,
     types: { heal: { color: '#5f8', w: 0.6 }, bomb: { color: '#ffd23f', w: 0.8 }, slow: { color: '#5af', w: 1 } },
@@ -148,7 +150,7 @@ function newRun() {
     items: [], slowT: 0, slowMul: 1, autoT: 0,
     xp: 0, plv: 1, xpNeed: CONFIG.xp.base, pending: 0, choosing: null, choiceIdx: 0, choiceLock: 0,
     up: { arc: 0, window: 0, hp: 0, split: 0, pierce: 0, combo: 0 }, skill: null, gauge: 0, skillUses: 0, itemsGot: 0,
-    hitstop: 0, shake: 0, cause: null, dyingT: 0, newBest: false,
+    hitstop: 0, shake: 0, manualT: 0, cause: null, dyingT: 0, newBest: false,
   };
 }
 newRun();
@@ -169,8 +171,34 @@ function levelParams(lv) {
 }
 const UPC = CONFIG.upgrades;
 function arcNow() { return CONFIG.shield.arc + G.up.arc * UPC.arc.add; }
-function windowNow() { return CONFIG.parry.window + G.up.window * UPC.window.add; }
-function perfectNow() { return CONFIG.parry.perfect + G.up.window * UPC.window.perf; }
+function windowNow() { return CONFIG.parry.window + G.up.window * UPC.window.add + (touchMode ? CONFIG.touch.windowBonus : 0); }
+function perfectNow() { return CONFIG.parry.perfect + G.up.window * UPC.window.perf + (touchMode ? CONFIG.touch.perfectBonus : 0); }
+let touchMode = false; // 마지막 입력이 터치면 true(마우스·키보드를 쓰면 false)
+function buzz(ms) { if (!touchMode) return; try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) { } }
+// 터치 조준 보정: 탭한 방향 ±assist 안의 적 탄 중 가장 먼저 방패에 닿을 탄 쪽으로. 없으면 아이템, 그것도 없으면 탭한 방향 그대로.
+function assistAim(a) {
+  const lim = CONFIG.touch.assist; let best = null, bt = Infinity;
+  for (const b of G.bullets) {
+    if (b.ref || b.dead) continue;
+    const sp = Math.hypot(b.vx, b.vy) || 1, ba = Math.atan2(-b.vy, -b.vx);   // 날아오는 쪽 방향
+    if (Math.abs(angDiff(ba, a)) > lim) continue;
+    const t = ((b.x - CX) * -b.vx + (b.y - CY) * -b.vy) / sp / sp;            // 중심까지 남은 시간
+    if (t > -0.05 && t < bt) { bt = t; best = ba; }
+  }
+  if (best !== null) return best;
+  for (const it of G.items) { const ia = Math.atan2(it.y - CY, it.x - CX); if (Math.abs(angDiff(ia, a)) <= lim / 2) return ia; }
+  return a;
+}
+function touchParry(rawAng) { const a = assistAim(rawAng); pointerAng = G.shAng = G.shTarget = a; aimMode = 'pointer'; parryReq = true; G.manualT = CONFIG.touch.holdAfterTap; }
+function imminentAngle() { // 가장 먼저 방패에 닿을 적 탄의 방향(1.2초 안)
+  let best = null, bt = CONFIG.touch.trackWithin;
+  for (const b of G.bullets) {
+    if (b.ref || b.dead) continue;
+    const sp = Math.hypot(b.vx, b.vy) || 1, t = ((b.x - CX) * -b.vx + (b.y - CY) * -b.vy) / sp / sp;
+    if (t > -0.05 && t < bt) { bt = t; best = Math.atan2(-b.vy, -b.vx); }
+  }
+  return best;
+}
 function maxHp() { return CONFIG.core.hp + G.up.hp; }
 function comboWindow() { return CONFIG.score.comboWindow + G.up.combo * UPC.combo.add; }
 const UPDEF = {
@@ -272,6 +300,11 @@ function updatePlay(dt) {
   } else if (aimMode === 'keys') {
     const dx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0), dy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
     if (dx || dy) G.shTarget = Math.atan2(dy, dx);
+  } else if (touchMode) {
+    // 터치: 끌고 있으면 손가락 방향, 방금 탭했으면 그 방향 유지, 그 외에는 가장 급한 탄을 자동으로 바라봄
+    G.manualT = Math.max(0, G.manualT - dt);
+    if (touchDown && !touchStart && pointerAng !== null) { G.shTarget = pointerAng; G.shAng = pointerAng; }
+    else if (G.manualT <= 0) { const a = imminentAngle(); if (a !== null) G.shTarget = a; }
   } else if (pointerAng !== null) { G.shTarget = pointerAng; G.shAng = pointerAng; }
   const dA = angDiff(G.shTarget, G.shAng);
   G.shAng += clamp(dA, -S.rotSpeed * dt, S.rotSpeed * dt);
@@ -392,10 +425,10 @@ function reflect(b, perfect) {
   G.rings.push({ x: b.x, y: b.y, t: 0, life: perfect ? 0.35 : 0.22, color: perfect ? CONFIG.colors.perfect : CONFIG.colors.ref, big: perfect });
   if (perfect) {
     G.perfects++; G.hitstop = CONFIG.fx.hitstopPerfect; G.shake = CONFIG.fx.shakePerfect;
-    popup(b.x, b.y - 18, 'PERFECT', CONFIG.colors.perfect, 18); sfx.perfect();
+    popup(b.x, b.y - 18, 'PERFECT', CONFIG.colors.perfect, 18); sfx.perfect(); buzz(CONFIG.touch.vibrate.perfect);
     burst(b.x, b.y, 14, CONFIG.colors.perfect, 220);
   } else {
-    G.hitstop = CONFIG.fx.hitstopNormal; sfx.parry(); burst(b.x, b.y, 8, CONFIG.colors.ref, 160);
+    G.hitstop = CONFIG.fx.hitstopNormal; sfx.parry(); buzz(CONFIG.touch.vibrate.parry); burst(b.x, b.y, 8, CONFIG.colors.ref, 160);
   }
 }
 
@@ -466,6 +499,7 @@ function useSkill() {
 
 function hurt(cause) {
   if (invincible || G.hurtT > 0) return;
+  buzz(CONFIG.touch.vibrate.hurt);
   G.hp--; G.hurtT = CONFIG.core.hurtInv; G.flash = 1; G.shake = CONFIG.fx.shakeHurt; G.hitstop = CONFIG.fx.hitstopHurt;
   G.combo = 0;
   for (const b of G.bullets) if (!b.ref && !b.dead) { b.dead = true; burst(b.x, b.y, 4, '#f66', 80); } // 맞으면 화면의 적 탄 제거(연속 피격 방지)
@@ -658,7 +692,7 @@ function render() {
     text('늦게 누를수록 PERFECT · 관통', W / 2, 514, 15, C.perfect, 'center', 'normal');
     text('잡을수록 레벨 업 · 아이템은 방패로 받기', W / 2, 536, 15, '#d9b8ff', 'center', 'normal');
     text('PC  마우스 조준 + 클릭 / 방향키 + Space · 스킬 Shift', W / 2, 564, 12, '#aab', 'center', 'normal');
-    text('모바일  탄이 오는 쪽을 탭 · 스킬은 오른쪽 아래 버튼', W / 2, 582, 12, '#aab', 'center', 'normal');
+    text('모바일  자동 조준 · 타이밍 맞춰 탭 · 끌면 직접 조준', W / 2, 582, 12, '#aab', 'center', 'normal');
     if (Math.floor(titleT * 2) % 2 === 0) text('클릭 · 탭 · Space로 시작', W / 2, 614, 16, C.text);
     if (best > 0) text('BEST ' + best, W / 2, 200, 14, '#889');
   }
@@ -746,6 +780,7 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (KEYMAP[k]) { keys[KEYMAP[k]] = true; aimMode = 'keys'; }
+  touchMode = false;
   if (e.repeat) return;
   if ((k === 'Shift' || k === 'x' || k === 'X') && state === 'play' && !autoPaused) skillReq = true;
   if (k === ' ' || k === 'Enter' || k === 'z' || k === 'Z') { if (!primaryAction() && state === 'play') parryReq = true; }
@@ -775,9 +810,10 @@ function angFromEvent(e) {
   const x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
   return Math.atan2(y - CY, x - CX);
 }
-let touchDown = false;
+let touchDown = false, touchStart = null;
 window.addEventListener('pointermove', e => {
-  if (e.pointerType === 'mouse' || touchDown) { pointerAng = angFromEvent(e); aimMode = 'pointer'; }
+  if (e.pointerType === 'mouse') { touchMode = false; pointerAng = angFromEvent(e); aimMode = 'pointer'; }
+  else if (touchDown) { const p = toLogical(e); if (touchStart && Math.hypot(p.x - touchStart.x, p.y - touchStart.y) > 12) { touchStart = null; } if (!touchStart) { pointerAng = angFromEvent(e); aimMode = 'pointer'; } } // 12px 넘게 움직여야 드래그 조준(탭의 미세한 흔들림이 보정 각도를 덮어쓰지 않게)
 });
 function toLogical(e) { const r = cv.getBoundingClientRect(); return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale }; }
 window.addEventListener('pointerdown', e => {
@@ -787,9 +823,9 @@ window.addEventListener('pointerdown', e => {
   if (e.button !== undefined && e.button > 0) return;
   const B = CONFIG.skill.btn;
   if (state === 'play' && !autoPaused && G.skill && Math.hypot(pt.x - B.x, pt.y - B.y) <= B.r + 8) { skillReq = true; return; } // 스킬 버튼
-  touchDown = e.pointerType !== 'mouse';
+  touchDown = e.pointerType !== 'mouse'; touchMode = touchDown; touchStart = pt;
   pointerAng = angFromEvent(e); aimMode = 'pointer';
-  if (state === 'play' && !autoPaused) { G.shAng = G.shTarget = pointerAng; parryReq = true; return; } // 탭한 방향으로 즉시 돌리고 튕겨내기
+  if (state === 'play' && !autoPaused) { if (touchMode) touchParry(pointerAng); else { G.shAng = G.shTarget = pointerAng; parryReq = true; } return; } // 탭한 방향으로 즉시 돌리고 튕겨내기
   primaryAction();
 });
 window.addEventListener('pointerup', () => { touchDown = false; });
